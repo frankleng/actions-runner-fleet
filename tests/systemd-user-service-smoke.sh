@@ -68,6 +68,11 @@ unit_path="${unit_dir}/actions.runner.example-org.ubuntu-runner-1.service"
 grep -Fq "WorkingDirectory=${runner_dir}" "${unit_path}"
 grep -Fq "ExecStart=${runner_dir}/runsvc.sh" "${unit_path}"
 grep -Fq "Slice=runners.slice" "${unit_path}"
+slice_defaults="${unit_dir}/runners.slice.d/10-fleet-memory.conf"
+grep -Fxq '[Slice]' "${slice_defaults}"
+grep -Fxq 'MemoryHigh=65%' "${slice_defaults}"
+grep -Fxq 'MemoryMax=90%' "${slice_defaults}"
+grep -Fxq 'MemorySwapMax=2G' "${slice_defaults}"
 grep -Fq "CPUQuota=300%" "${unit_path}"
 # The user manager's login-session variables never reach the listener.
 for session_variable in SSH_AUTH_SOCK GPG_AGENT_INFO DBUS_SESSION_BUS_ADDRESS DISPLAY XAUTHORITY XDG_RUNTIME_DIR; do
@@ -139,6 +144,7 @@ RUNNER_NPROC_BIN="${nproc_stub}" RUNNER_SYSTEMCTL_BIN="${systemctl_stub}" RUNNER
 ! grep -q '{{' "${unit_path}"
 grep -Fq "Description=GitHub Actions Runner (ubuntu-runner-1)" "${unit_path}"
 grep -Fq "CPUQuota=150%" "${unit_path}"
+RUNNER_HOST_TOOLS_DIR="${temp_dir}/host-tools" RUNNER_PNPM_STORE_DIR="${temp_dir}/pnpm-store" \
 RUNNER_LOGINCTL_BIN="${loginctl_stub}" RUNNER_TEST_LOGINCTL_LOG="${loginctl_log}" \
 RUNNER_NPROC_BIN="${nproc_stub}" RUNNER_SYSTEMCTL_BIN="${systemctl_stub}" RUNNER_SYSTEMD_USER_DIR="${unit_dir}" RUNNER_TEST_SYSTEMCTL_LOG="${systemctl_log}" "${runner_dir}/svc.sh" install >/dev/null
 cmp -s "${ROOT_DIR}/overlay/runsvc.sh" "${runner_dir}/runsvc.sh"

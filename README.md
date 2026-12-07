@@ -623,6 +623,23 @@ explicitly detaches and reparents a process can escape that best-effort cap.
 After setup, confirm each runner is idle/online in GitHub settings and run a
 representative workflow for every GitHub target.
 
+### Linux runner memory limits
+
+The service installer puts all runner services managed by the same systemd
+user manager in `runners.slice`, so pools under that account share one memory
+budget. By default, the kernel starts reclaiming memory and throttling runner
+processes at 65% of usable host RAM. The hard cap is 90% of usable host RAM,
+and the slice can use up to 2 GiB of swap. If the slice hits the hard cap and
+reclaim fails, the kernel can kill a process inside the slice.
+
+Installing or reconciling runner services installs the defaults for the shared
+slice. Persistent overrides set with `systemctl --user set-property runners.slice`
+take precedence. For example, to change the hard cap for this account:
+
+```bash
+systemctl --user set-property runners.slice MemoryMax=60G
+```
+
 ## Add a single runner without a fleet manifest
 
 For guided setup, omit `--url`. The script defaults to organization scope, then

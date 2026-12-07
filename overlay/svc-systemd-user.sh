@@ -179,6 +179,22 @@ ensure_linger() {
   fi
 }
 
+install_runner_slice_defaults() {
+  local drop_in_dir="${UNIT_DIR}/runners.slice.d"
+  local temp_path
+
+  mkdir -p "${drop_in_dir}"
+  temp_path="$(mktemp "${drop_in_dir}/.fleet-memory.XXXXXX")"
+  cat > "${temp_path}" <<'EOF'
+[Slice]
+MemoryHigh=65%
+MemoryMax=90%
+MemorySwapMax=2G
+EOF
+  chmod 0644 "${temp_path}"
+  mv "${temp_path}" "${drop_in_dir}/10-fleet-memory.conf"
+}
+
 install_service() {
   ensure_linger
   (cd "${RUNNER_ROOT}" && ./env.sh)
@@ -190,6 +206,7 @@ install_service() {
   mv "${RUNNER_ROOT}/runsvc.sh.tmp" "${RUNNER_ROOT}/runsvc.sh"
   persist_cpu_quota_percent "$(read_cpu_quota_percent)"
   render_service_unit
+  install_runner_slice_defaults
   printf '%s\n' "${UNIT_PATH}" > "${CONFIG_PATH}"
   "${SYSTEMCTL_BIN}" --user daemon-reload
   "${SYSTEMCTL_BIN}" --user enable "${UNIT_NAME}"
