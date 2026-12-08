@@ -165,6 +165,39 @@ if (
   exit 1
 fi
 
+max_cpu_quota="$(( $(sysctl -n hw.ncpu) * 100 ))"
+(
+  cd "${runner_dir}"
+  RUNNER_LAUNCHD_USER_HOME="${temp_user_home}" \
+  RUNNER_LAUNCH_PATH="${launch_daemons_path}" \
+  RUNNER_LAUNCHCTL_BIN="${launchctl_stub}" \
+  ./svc.sh set-cpu-limit "${max_cpu_quota}"
+)
+[ "$(cat "${runner_dir}/.cpu-quota")" = "${max_cpu_quota}" ]
+
+cat > "${runner_dir}/externals/node20/bin/node" <<'EOF'
+#!/bin/bash
+sleep 0.5
+exit 0
+EOF
+rm -f "${cpulimit_log}"
+cat > "${runner_dir}/tools/bin/cpulimit" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" > "${RUNNER_TEST_CPULIMIT_LOG:?}"
+exit 1
+EOF
+chmod +x "${runner_dir}/tools/bin/cpulimit"
+(
+  cd "${runner_dir}"
+  RUNNER_LOG_PRUNE_INTERVAL_SECONDS=0 \
+  RUNNER_TEST_CPULIMIT_LOG="${cpulimit_log}" \
+    ./runsvc.sh
+)
+if [ -f "${cpulimit_log}" ]; then
+  echo "expected full-host CPU quota (${max_cpu_quota}%) to bypass cpulimit"
+  exit 1
+fi
+
 log_dir="${runner_dir}/home/Library/Logs/actions.runner.example-org.smoke-runner"
 diag_dir="${runner_dir}/_diag"
 mkdir -p "${log_dir}" "${diag_dir}/blocks" "${diag_dir}/pages"

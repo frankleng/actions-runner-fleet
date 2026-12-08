@@ -280,7 +280,17 @@ STUB
     CCACHE_INSTALL_DIR="${HOST_TOOLS_DIR}/ccache/${CCACHE_VERSION}"
     CCACHE_BIN_PATH="${CCACHE_INSTALL_DIR}/ccache"
     CCACHE_STORE_DIR="${HOST_TOOLS_DIR}/ccache-store"
-    CCACHE_MAX_SIZE="$1"
+    CCACHE_MAX_SIZE_PATH="${HOST_TOOLS_DIR}/ccache-max-size"
+    if [ -n "${1:-}" ]; then
+      RUNNER_CCACHE_MAX_SIZE="$1"
+      CCACHE_MAX_SIZE="${RUNNER_CCACHE_MAX_SIZE}"
+    elif [ -f "${CCACHE_MAX_SIZE_PATH}" ] && [ ! -L "${CCACHE_MAX_SIZE_PATH}" ]; then
+      unset RUNNER_CCACHE_MAX_SIZE
+      CCACHE_MAX_SIZE="$(tr -d '[:space:]' < "${CCACHE_MAX_SIZE_PATH}")"
+    else
+      unset RUNNER_CCACHE_MAX_SIZE
+      CCACHE_MAX_SIZE="8G"
+    fi
     install_ccache
   )
 
@@ -294,10 +304,17 @@ STUB
     echo "a rejected size must leave the existing ccache entry untouched"
     exit 1
   }
+  [ ! -e "${ccache_host_tools}/ccache-max-size" ] || {
+    echo "a rejected size must not be persisted"
+    exit 1
+  }
 
   install_ccache_for_test 3G
   [ ! -L "${ccache_check_dir}/runner/tools/bin/ccache" ]
   [ -d "${ccache_host_tools}/ccache-store" ]
+  [ "$(cat "${ccache_host_tools}/ccache-max-size")" = "3G" ]
+  # Re-provisioning without RUNNER_CCACHE_MAX_SIZE keeps the saved host limit.
+  install_ccache_for_test ""
   wrapper_output="$(env -i "${ccache_check_dir}/runner/tools/bin/ccache" clang -c a.c)"
   [ "${wrapper_output}" = "dir=${ccache_host_tools}/ccache-store
 base=${ccache_check_dir}/runner

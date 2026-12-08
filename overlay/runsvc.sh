@@ -40,6 +40,7 @@ PRUNE_PID=""
 CPULIMIT_PID=""
 CPULIMIT_MONITOR_PID=""
 MACOS_CPU_QUOTA_PERCENT=""
+MACOS_CPU_MAX_PERCENT=""
 
 shutdown_children() {
   if [ -n "${CPULIMIT_MONITOR_PID}" ]; then
@@ -141,18 +142,16 @@ process_is_active() {
 }
 
 prepare_macos_cpu_limiter() {
-  local maximum_percent
-
   [ "$(uname -s)" = "Darwin" ] || return 0
   [ -x "${RUNNER_CPULIMIT_BIN}" ] || {
     echo "macOS CPU limiter is missing or not executable: ${RUNNER_CPULIMIT_BIN}" >&2
     exit 1
   }
 
+  MACOS_CPU_MAX_PERCENT="$(( $(sysctl -n hw.ncpu) * 100 ))"
   MACOS_CPU_QUOTA_PERCENT="$(read_cpu_quota_percent)"
-  maximum_percent="$(( $(sysctl -n hw.ncpu) * 100 ))"
-  [ "${MACOS_CPU_QUOTA_PERCENT}" -le "${maximum_percent}" ] || {
-    echo "CPU quota must not exceed ${maximum_percent}% on this Mac" >&2
+  [ "${MACOS_CPU_QUOTA_PERCENT}" -le "${MACOS_CPU_MAX_PERCENT}" ] || {
+    echo "CPU quota must not exceed ${MACOS_CPU_MAX_PERCENT}% on this Mac" >&2
     exit 1
   }
 }
@@ -165,20 +164,29 @@ start_macos_cpu_limiter() {
     trap 'exit 0' TERM INT
     while process_is_active "${PID}"; do
       next_quota="$(read_cpu_quota_percent)" || next_quota="${MACOS_CPU_QUOTA_PERCENT}"
-      if [ -z "${CPULIMIT_PID}" ] || [ "${next_quota}" != "${MACOS_CPU_QUOTA_PERCENT}" ]; then
+      if [ "${next_quota}" -ge "${MACOS_CPU_MAX_PERCENT}" ]; then
         if [ -n "${CPULIMIT_PID}" ]; then
           kill "${CPULIMIT_PID}" 2>/dev/null || true
           wait "${CPULIMIT_PID}" 2>/dev/null || true
+          CPULIMIT_PID=""
         fi
         MACOS_CPU_QUOTA_PERCENT="${next_quota}"
-        "${RUNNER_CPULIMIT_BIN}" --limit "${MACOS_CPU_QUOTA_PERCENT}" --include-children --pid "${PID}" &
-        CPULIMIT_PID=$!
-        sleep 0.1
-      fi
-      if ! process_is_active "${CPULIMIT_PID}"; then
-        echo "macOS CPU limiter failed; stopping the listener" >&2
-        kill -INT "${PID}" 2>/dev/null || true
-        exit 1
+      else
+        if [ -z "${CPULIMIT_PID}" ] || [ "${next_quota}" != "${MACOS_CPU_QUOTA_PERCENT}" ]; then
+          if [ -n "${CPULIMIT_PID}" ]; then
+            kill "${CPULIMIT_PID}" 2>/dev/null || true
+            wait "${CPULIMIT_PID}" 2>/dev/null || true
+          fi
+          MACOS_CPU_QUOTA_PERCENT="${next_quota}"
+          "${RUNNER_CPULIMIT_BIN}" --limit "${MACOS_CPU_QUOTA_PERCENT}" --include-children --pid "${PID}" &
+          CPULIMIT_PID=$!
+          sleep 0.1
+        fi
+        if ! process_is_active "${CPULIMIT_PID}"; then
+          echo "macOS CPU limiter failed; stopping the listener" >&2
+          kill -TERM "${PID}" 2>/dev/null || true
+          exit 1
+        fi
       fi
       sleep 1
     done

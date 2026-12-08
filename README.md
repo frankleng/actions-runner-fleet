@@ -575,7 +575,8 @@ cache settings itself before running the pinned binary: `CCACHE_DIR` points at
 the shared store, `CCACHE_BASEDIR` at the runner root (so a result compiled on
 one runner hits on another), and `CCACHE_MAXSIZE` (default `8G`) is the limit
 beyond which ccache evicts the least recently used results. Set
-`RUNNER_CCACHE_MAX_SIZE` when provisioning to change it. Results are keyed on
+`RUNNER_CCACHE_MAX_SIZE` when provisioning to change it; the validated value is
+saved in `host-tools/ccache-max-size` so later reconciles keep it. Results are keyed on
 the compiler's `-v` output rather than its file timestamp, so an Xcode update
 never reuses objects from the previous compiler.
 
@@ -619,6 +620,18 @@ CPU quota values are whole-number percentages (`100%` is one logical CPU,
 `200%` is two) and cannot exceed the available logical CPU count multiplied by
 100. The macOS limiter follows the runner's process tree; a workflow that
 explicitly detaches and reparents a process can escape that best-effort cap.
+
+On macOS the limiter enforces any quota below `100% × hw.ncpu` by polling the
+process tree and repeatedly stopping and resuming the whole job (`SIGSTOP`/`SIGCONT`).
+A quota well below what a build wants stretches every short step, not just
+compiles, and `cpulimit` itself burns noticeable CPU polling large build trees.
+Steps with fixed deadlines then fail: the listener kills a `Runner.Worker` that
+takes over 30 seconds to start (GitHub reports the job with zero steps after its
+10-minute start timeout), and Expo's `@ExpoModule` scanner gives up after 5
+seconds. Setting the quota to `100% × hw.ncpu` (for example `1000` on a 10-core
+Mac) bypasses `cpulimit` completely — no `SIGSTOP`/`SIGCONT` and zero polling
+overhead — so give Xcode runners the full host and limit how many heavy jobs run
+at once instead of throttling each one.
 
 After setup, confirm each runner is idle/online in GitHub settings and run a
 representative workflow for every GitHub target.

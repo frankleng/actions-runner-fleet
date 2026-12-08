@@ -114,7 +114,14 @@ CCACHE_BIN_PATH="${CCACHE_INSTALL_DIR}/ccache"
 # cache survives between builds. ccache evicts least-recently-used results to
 # stay under the size limit.
 CCACHE_STORE_DIR="${HOST_TOOLS_DIR}/ccache-store"
-CCACHE_MAX_SIZE="${RUNNER_CCACHE_MAX_SIZE:-8G}"
+CCACHE_MAX_SIZE_PATH="${HOST_TOOLS_DIR}/ccache-max-size"
+if [ -n "${RUNNER_CCACHE_MAX_SIZE:-}" ]; then
+  CCACHE_MAX_SIZE="${RUNNER_CCACHE_MAX_SIZE}"
+elif [ -f "${CCACHE_MAX_SIZE_PATH}" ] && [ ! -L "${CCACHE_MAX_SIZE_PATH}" ]; then
+  CCACHE_MAX_SIZE="$(tr -d '[:space:]' < "${CCACHE_MAX_SIZE_PATH}")"
+else
+  CCACHE_MAX_SIZE="8G"
+fi
 if [ "${RUNNER_SERVICE_MANAGER}" = "launchd" ]; then
   AWS_BIN_PATH="${AWS_INSTALL_DIR}/aws"
   AWS_PACKAGE_URL="${RUNNER_AWS_PACKAGE_URL:-https://awscli.amazonaws.com/AWSCLIV2-${AWS_VERSION}.pkg}"
@@ -841,6 +848,11 @@ install_ccache() {
     [ "${max_size}" = "0" ]; then
     echo "RUNNER_CCACHE_MAX_SIZE must be a nonzero ccache size such as 8G or 512Mi (received '${CCACHE_MAX_SIZE}')" >&2
     exit 1
+  fi
+
+  if [ -n "${RUNNER_CCACHE_MAX_SIZE:-}" ] && [ -n "${CCACHE_MAX_SIZE_PATH:-}" ] && [ ! -L "${CCACHE_MAX_SIZE_PATH}" ]; then
+    printf '%s\n' "${CCACHE_MAX_SIZE}" > "${CCACHE_MAX_SIZE_PATH}.tmp.$$"
+    mv -f "${CCACHE_MAX_SIZE_PATH}.tmp.$$" "${CCACHE_MAX_SIZE_PATH}"
   fi
 
   write_ccache_wrapper
