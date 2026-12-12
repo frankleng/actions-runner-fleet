@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateConfig, githubClient, snapshot, plan, decodeJit, effectiveQuota, hardwareRunnerBounds, hardwareMinCpuQuota, reservationDecision, RESERVATION_GRACE_MS, nextGithubPollAt, localSharing,
+import { validateConfig, githubClient, snapshot, plan, decodeJit, effectiveQuota, hardwareRunnerBounds, hardwareMinCpuQuota, reservationDecision, RESERVATION_GRACE_MS, nextGithubPollAt, localSharing, slotQuotas,
   githubFailure, trackHealth, healthWriteDue, HEALTH_WRITE_INTERVAL_MS } from '../lib/runnerctl-autoscale.mjs';
 import { restrictToOwner } from '../lib/runnerctl-platform.mjs';
 
@@ -199,6 +199,79 @@ test('queue discovery records when each matching job was queued and lists only t
   assert.ok(endpoints.includes('/orgs/example-org/actions/runner-groups/1/runners'));
   assert.ok(!endpoints.includes('/orgs/example-org/actions/runners'));
 });
+async function releaseSnapshot(f, runs) {
+  return snapshot(f.c, async (endpoint, key) => {
+    if (key === 'runners') return f.data.runners;
+    if (key === 'workflow_runs') return endpoint.includes('status=in_progress') ? runs.map((run, i) => ({
+      id: i + 1, event: 'push', head_repository: { full_name: f.c.repositories[0] }, ...run
+    })) : [];
+    return runs[Number(endpoint.split('/runs/')[1].split('/')[0]) - 1].jobs;
+  }, f.local);
+}
+
+test('only matching production jobs bypass the CPU queue delay, never the memory or pool limits', async () => {
+  const f = fixture(6, 6);
+  f.data.runners = f.data.runners.filter(r => r.status === 'online');
+  const queued = id => ({ id, status: 'queued', labels: ['self-hosted'] });
+  const runs = [
+    { head_branch: 'release/candidate-casa-2026', jobs: [queued(1), queued(1), { ...queued(2), labels: ['Windows'] }] },
+    { head_branch: 'master', event: 'workflow_dispatch', jobs: [queued(3)] },
+    { head_branch: 'master', event: 'pull_request', jobs: [queued(4)] },
+    { head_branch: 'master', head_repository: { full_name: 'fork/repo' }, jobs: [queued(5)] },
+    { head_branch: 'release/other', jobs: [queued(6)] },
+    { head_branch: 'develop', jobs: [queued(7)] }
+  ];
+  const data = await releaseSnapshot(f, runs);
+  const host = { ...f.host, load: 2 };
+  assert.equal(data.queued, 6);
+  assert.equal(plan(f.c, data, f.local, host, {}, 0).start.length, 2);
+  assert.equal(plan({ ...f.c, maxRunners: 7 }, data, f.local, host, {}, 0).start.length, 1);
+  assert.equal(plan(f.c, data, f.local, { ...host, freeMemoryPercent: 1 }, {}, 0).start.length, 0);
+  f.c.productionBranches = [];
+  assert.equal(plan(f.c, await releaseSnapshot(f, runs), f.local, host, {}, 0).start.length, 0);
+});
+
+test('a release receives spare CPU only on its assigned registration and only while current', async () => {
+  const f = fixture(6, 4);
+  const job = { id: 1, runner_name: 'runner-1', runner_id: 1, status: 'in_progress', labels: ['self-hosted'] };
+  const runs = [{ head_branch: 'master', jobs: [job, { ...job, id: 2, runner_name: 'runner-2', runner_id: 999 }] }];
+  const state = {};
+  const p = plan(f.c, await releaseSnapshot(f, runs), f.local, f.host, state, 0);
+  const release = p.quotas.forSlot('runner-1');
+  const background = p.quotas.forSlot('runner-2');
+  assert.ok(release > p.quota && background < p.quota);
+  assert.ok(release + 3 * background <= 4 * p.quota);
+  assert.equal(p.quotas.forSlot('runner-5'), p.quota);
+  const cached = now => slotQuotas(f.c, f.local, f.host, state, now, p.quota).forSlot('runner-1');
+  assert.equal(cached(1000), release);
+  assert.equal(cached(181000), p.quota);
+  f.local.get('runner-1').id = 45;
+  assert.equal(cached(1000), p.quota);
+  f.local.get('runner-1').id = 1;
+  job.status = 'completed';
+  const finished = plan(f.c, await releaseSnapshot(f, runs), f.local, f.host, state, 2000);
+  assert.equal(finished.quotas.forSlot('runner-1'), p.quota);
+  assert.equal(finished.quotas.forSlot('runner-2'), p.quota);
+});
+
+test('automatic floors leave production CPU on a saturated host and explicit bounds still win', async () => {
+  const f = fixture(10, 10);
+  const host = { cpus: 32, load: 4, freeMemoryPercent: 20 };
+  const runs = [{ head_branch: 'release/candidate-example', jobs: [
+    { id: 1, runner_name: 'runner-1', runner_id: 1, status: 'in_progress', labels: ['Linux'] }
+  ] }];
+  const data = await releaseSnapshot(f, runs);
+  const c = validateConfig({ ...f.c, minCpuQuotaPercent: 'auto' }, host);
+  const p = plan(c, data, f.local, host, {}, 0);
+  assert.equal(p.quotas.forSlot('runner-1'), 800);
+  assert.ok(p.quotas.forSlot('runner-2') * 9 + 800 <= 3200);
+  const fixed = config({ minCpuQuotaPercent: 400, maxCpuQuotaPercent: 400 });
+  const capped = plan(fixed, data, f.local, host, {}, 0);
+  assert.equal(capped.quotas.forSlot('runner-1'), 400);
+  assert.equal(capped.quotas.forSlot('runner-2'), 400);
+  assert.throws(() => config({ productionBranches: ['*'] }));
+});
+
 test('unchanged pages are revalidated by ETag and reused across polls', async () => {
   const etags = new Map();
   const sent = [];

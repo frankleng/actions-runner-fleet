@@ -854,10 +854,34 @@ hosts can claim queued jobs first.
 | `minFreeMemoryPercent` | 10 | Block growth and reduce CPU budget below this available-memory level |
 | `cpuBudgetPercent` | 80 | Normal pool CPU budget as a percentage of host CPU capacity |
 | `pressureCpuBudgetPercent` | 30 | Pool CPU budget under host pressure |
-| `pressureQueueGraceSeconds` | 60 | Under CPU pressure, how long a queued job waits before it gets a runner anyway |
+| `pressureQueueGraceSeconds` | 60 | Under CPU pressure, how long an ordinary queued job waits before it gets a runner anyway |
+| `productionBranches` | `["master", "release/candidate-*"]` | Branches whose pushes and manual runs receive priority in monitored repositories. A final `*` matches a prefix. Use `[]` to disable. |
 | `minCpuQuotaPercent` / `maxCpuQuotaPercent` | `auto` / 800 | Per-runner quota bounds; 100% means one logical CPU. The automatic floor is an eighth of the host, between 100% and 400%, and never above the ceiling |
 | `runnerUpdates` | `auto` | `auto` moves slots to newer verified runner releases; `off` leaves every slot on the runner it has ([Runner updates](#runner-updates)) |
 | `runnerVersion` | none | Pin slots to this exact release (for example `"2.338.2"`) instead of the latest; slots never move backwards |
+
+**Production priority.** Each autoscaler uses the run and job data it already
+reads. A matching queued release skips the CPU pressure delay. Memory limits,
+runner labels, group membership and the maximum pool size still apply. GitHub
+chooses which job takes each listener, so a busy pool cannot promise queue
+order. The controller never interrupts a running job. Pull requests and runs
+from forks get no priority.
+
+When release and ordinary jobs share a host, the controller targets three CPU
+shares per release worker and one per ordinary worker. It applies the caps
+through the same Linux, macOS and Windows services as normal scaling, including
+managed baseline runners. Explicit CPU bounds still apply. During a mixed
+workload, the automatic floor for ordinary jobs can drop to one logical CPU.
+For example, on a busy 32-CPU host with ten workers and default CPU settings,
+one release worker gets up to eight CPUs and the other nine each get 2.66.
+These are ceilings, not reservations. Standalone runners outside a managed pool
+are unaffected.
+
+The next successful poll restores normal sharing when the release ends. During
+API outages the controller forgets assignments after three poll intervals or
+when a slot changes registration. Check `productionQueued`, `productionBusy`,
+`productionCpuQuotaPercent` and `backgroundCpuQuotaPercent` in
+`./runnerctl autoscale --dry-run`. No additional GitHub permissions are needed.
 
 The CPU budget is divided among the runners expected to work: busy ones plus
 those about to take queued jobs. Idle warm listeners use no CPU, so they do not

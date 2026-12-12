@@ -6,7 +6,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseRegistry, parseServiceStatusOutput } from '../lib/runnerctl-core.mjs';
-import { AutoscaleError, validateConfig, githubClient, snapshot, hostSample, plan, cpuPolicy, effectiveQuota, reservationDecision, runnerListEndpoint, nextGithubPollAt, localSharing,
+import { AutoscaleError, validateConfig, githubClient, snapshot, hostSample, plan, cpuPolicy, effectiveQuota, reservationDecision, runnerListEndpoint, nextGithubPollAt, localSharing, slotQuotas,
   githubFailure, trackHealth, healthWriteDue, HEALTH_FILE } from '../lib/runnerctl-autoscale.mjs';
 
 import { acquireControllerLock, configureController, boundControllerLog } from '../lib/runnerctl-autoscale-service.mjs';
@@ -85,6 +85,18 @@ async function setQuota(r, quota) {
   unitsChanged = true;
   await command('./svc.sh', args, r.directory);
   r.quota = quota;
+}
+async function applyQuotas(local, quotas) {
+  for (const [name, slot] of local) {
+    if (quitting) break;
+    if (slot.unavailable) continue;
+    const quota = quotas.forSlot(name);
+    if (slot.quota !== quota) {
+      try { await setQuota(slot, quota); }
+      catch { slot.unavailable = true; slot.phase = 'blocked'; }
+    }
+  }
+  await flushUnits();
 }
 async function flushUnits() {
   if (unitsChanged && process.platform === 'linux') await command('systemctl', ['--user', 'daemon-reload']);
@@ -513,17 +525,8 @@ try {
         const host = hostSample();
         const active = [...local.values()].filter(r => r.active).length;
         const policy = cpuPolicy(c, localSharing(c, state, active, Date.now()), host, state);
-        if (apply && !quitting) {
-          for (const r of [...local.values()].filter(r => !r.unavailable)) {
-            if (quitting) break;
-            if (r.quota !== policy.quota) {
-              try { await setQuota(r, policy.quota); }
-              catch { r.unavailable = true; r.phase = 'blocked'; continue; }
-              r.quota = policy.quota;
-            }
-          }
-        }
-        await flushUnits();
+        const quotas = slotQuotas(c, local, host, state, Date.now(), policy.quota);
+        if (apply && !quitting) await applyQuotas(local, quotas);
         localReport = { mode: apply ? 'apply' : 'dry-run', queueAvailable: false, active, unavailable,
           pressure: policy.pressure, cpuQuotaPercent: policy.quota };
         // Local CPU control is complete before any authentication or GitHub calls.
@@ -548,14 +551,7 @@ try {
 
         if (apply && !quitting) {
           // Set quotas before bringing more workers online, including stopped pool members.
-          for (const r of [...local.values()].filter(r => !r.unavailable)) {
-            if (quitting) break;
-            if (r.quota !== p.quota) {
-              try { await setQuota(r, p.quota); }
-              catch { r.unavailable = true; r.phase = 'blocked'; }
-            }
-          }
-          await flushUnits();
+          await applyQuotas(local, p.quotas);
           for (const name of p.start) {
             if (quitting) break;
             const slot = local.get(name);
@@ -587,6 +583,8 @@ try {
         poll.outcome = 'ok';
         console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', queued: p.queued, waiting: p.waiting, active: p.active, unavailable,
           busy: p.busy, desired: p.desired, pressure: p.pressure, cpuQuotaPercent: p.quota,
+          productionQueued: p.priorityQueued, productionBusy: p.quotas.priority,
+          productionCpuQuotaPercent: p.quotas.production, backgroundCpuQuotaPercent: p.quotas.regular,
           loadPerCpu: Math.round(host.load * 100) / 100, plannedStarts: p.start.length,
           retiring: p.retiring, started, ...(Number.isFinite(api.rate.remaining) ? { rateRemaining: api.rate.remaining } : {}),
           ...(target ? { runnerTarget: target.version, outdated: [...local.values()].filter(s => outdated(s, target)).length } : {}) }));

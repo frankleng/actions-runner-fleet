@@ -29,9 +29,11 @@ export function validateConfig(raw, hardware) {
     minFreeMemoryPercent: 10, cpuBudgetPercent: 80, pressureCpuBudgetPercent: 30,
     minCpuQuotaPercent: hardwareMinCpuQuota(hardware?.cpus), maxCpuQuotaPercent: 800, pressureQueueGraceSeconds: 60 };
   const allowed = new Set([...Object.keys(defaults), 'scope', 'target', 'repositories', 'runners', 'labels', 'runnerGroupId', 'baselineRunners',
-    'runnerUpdates', 'runnerVersion']);
+    'runnerUpdates', 'runnerVersion', 'productionBranches']);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.has(k))) fail();
-  const c = { ...defaults, baselineRunners: [], runnerUpdates: 'auto', runnerVersion: null, ...raw };
+  const c = { ...defaults, productionBranches: ['master', 'release/candidate-*'], baselineRunners: [], runnerUpdates: 'auto', runnerVersion: null, ...raw };
+  if (!Array.isArray(c.productionBranches) || c.productionBranches.some(branch =>
+    typeof branch !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_./-]*\*?$/.test(branch))) fail();
   // Runner updates: "auto" follows the latest release (or runnerVersion when
   // pinned), "off" leaves every slot on the runner it has.
   if (!['auto', 'off'].includes(c.runnerUpdates) || (c.runnerVersion !== null && (typeof c.runnerVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(c.runnerVersion)))) fail();
@@ -70,6 +72,11 @@ export function validateConfig(raw, hardware) {
       c.lowLoad >= c.highLoad ||
       c.minCpuQuotaPercent > c.maxCpuQuotaPercent || c.pressureCpuBudgetPercent > c.cpuBudgetPercent ||
       [c.minFreeMemoryPercent, c.cpuBudgetPercent, c.pressureCpuBudgetPercent].some(v => v > 100)) fail();
+  // The automatic floor may otherwise grant more than the entire host to
+  // background work. Operator-specified minimums remain hard bounds.
+  Object.defineProperty(c, 'backgroundFloor', {
+    value: automatic('minCpuQuotaPercent') ? Math.min(100, c.minCpuQuotaPercent) : c.minCpuQuotaPercent
+  });
   return c;
 }
 
@@ -285,6 +292,16 @@ export function decodeJit(c, name, data) {
   return files;
 }
 
+// GitHub chooses the listener. Only trust a release on the repository's own
+// branch, never a pull request whose source happens to share its name.
+function productionRun(c, run, repo) {
+  if (!['push', 'workflow_dispatch'].includes(run.event) || typeof run.head_branch !== 'string' ||
+      run.head_repository?.full_name?.toLowerCase() !== repo.toLowerCase()) return false;
+  return c.productionBranches.some(branch => branch.endsWith('*')
+    ? run.head_branch.startsWith(branch.slice(0, -1))
+    : run.head_branch === branch);
+}
+
 export async function snapshot(c, api, local) {
   const remote = await api(runnerListEndpoint(c), 'runners');
   const runners = [...c.baselineRunners, ...c.runners].map(name => {
@@ -305,6 +322,8 @@ export async function snapshot(c, api, local) {
   const eligible = new Set(c.labels.map(l => l.toLowerCase()));
   // When each matching queued job was created; null when GitHub omits it.
   const queuedAt = [];
+  const priorityQueued = new Set();
+  const priorityRunners = new Map();
   const abort = { failed: false };
   await mapLimit(c.repositories, 4, async repo => {
     const runs = new Map();
@@ -314,22 +333,30 @@ export async function snapshot(c, api, local) {
       runs.set(run.id, run);
     }
     const jobs = new Set();
-    const jobLists = await mapLimit([...runs.values()], 4, run => api(`/repos/${repo}/actions/runs/${run.id}/jobs?filter=latest`, 'jobs'), abort);
-    for (const job of jobLists.flat()) {
-      if (!Number.isSafeInteger(job.id) || typeof job.status !== 'string' || !Array.isArray(job.labels) ||
-          job.labels.some(l => typeof l !== 'string')) throw new AutoscaleError('Invalid workflow job');
-      if (!jobs.has(job.id) && job.status === 'queued' && job.labels.length &&
-          job.labels.every(l => eligible.has(l.toLowerCase()))) {
-        const created = Date.parse(job.created_at);
-        queuedAt.push(Number.isFinite(created) ? created : null);
+    await mapLimit([...runs.values()], 4, async run => {
+      const priority = productionRun(c, run, repo);
+      const list = await api(`/repos/${repo}/actions/runs/${run.id}/jobs?filter=latest`, 'jobs');
+      for (const job of list) {
+        if (!Number.isSafeInteger(job.id) || typeof job.status !== 'string' || !Array.isArray(job.labels) ||
+            job.labels.some(l => typeof l !== 'string')) throw new AutoscaleError('Invalid workflow job');
+        if (jobs.has(job.id)) continue;
+        jobs.add(job.id);
+        if (job.status === 'queued' && job.labels.length && job.labels.every(l => eligible.has(l.toLowerCase()))) {
+          if (priority) priorityQueued.add(queuedAt.length);
+          const created = Date.parse(job.created_at);
+          queuedAt.push(Number.isFinite(created) ? created : null);
+        }
+        if (priority && job.status === 'in_progress' && Number.isSafeInteger(job.runner_id) &&
+            local.get(job.runner_name)?.id === job.runner_id) {
+          priorityRunners.set(job.runner_name, job.runner_id);
+        }
       }
-      jobs.add(job.id);
-    }
+    }, abort);
   }, abort);
   // Pool runners GitHub reports online; health alerts when jobs queue with none.
   const names = new Set([...c.baselineRunners, ...c.runners]);
   const online = remote.filter(r => names.has(r?.name) && r.status === 'online').length;
-  return { runners, queued: queuedAt.length, queuedAt, online };
+  return { runners, queued: queuedAt.length, queuedAt, online, priorityQueued, priorityRunners };
 }
 
 export function hostSample() {
@@ -372,7 +399,35 @@ export function localSharing(c, state, active, now) {
   return Math.max(1, recent ? Math.min(state.sharing, active) : active);
 }
 
-export function plan(c, { runners, queued, queuedAt = [] }, local, host, state, now) {
+// Reuse the last assignment in the local-only part of a poll. A new
+// registration in the same slot must never inherit its predecessor's boost.
+export function slotQuotas(c, local, host, state, now, quota) {
+  const equal = { regular: quota, production: quota, priority: 0, forSlot: () => quota };
+  if (!state.assignments || now - state.sharingAt > 3 * c.intervalSeconds * 1000) return equal;
+  const working = new Map();
+  let priority = 0;
+  for (const [name, assignment] of state.assignments) {
+    const slot = local.get(name);
+    if (!slot?.active || slot.unavailable || slot.id !== assignment.id) continue;
+    working.set(name, assignment.priority);
+    if (assignment.priority) priority++;
+  }
+  if (!priority || priority === working.size) return { ...equal, priority };
+
+  // Aim for three shares per release worker and one per other busy
+  // worker. Redistribute unused shares when release jobs hit the ceiling.
+  const background = working.size - priority;
+  const budget = Math.min(host.cpus * 100, quota * working.size);
+  const ceiling = Math.min(host.cpus * 100, c.maxCpuQuotaPercent);
+  const regular = Math.min(quota, Math.max(c.backgroundFloor ?? c.minCpuQuotaPercent,
+    Math.floor(budget / (background + 3 * priority)),
+    Math.floor((budget - priority * ceiling) / background)));
+  const production = Math.min(ceiling, Math.max(quota, Math.floor((budget - regular * background) / priority)));
+  return { regular, production, priority,
+    forSlot: name => working.has(name) ? (working.get(name) ? production : regular) : quota };
+}
+
+export function plan(c, { runners, queued, queuedAt = [], priorityQueued = new Set(), priorityRunners = new Map() }, local, host, state, now) {
   if (![host.cpus, host.load, host.freeMemoryPercent].every(Number.isFinite) || host.cpus < 1 || host.load < 0) {
     throw new AutoscaleError('Host metrics unavailable');
   }
@@ -390,7 +445,9 @@ export function plan(c, { runners, queued, queuedAt = [] }, local, host, state, 
   // Under CPU pressure a fresh job waits one grace period for the host to
   // recover, then gets a runner anyway: contention only slows a job, while a
   // job with no runner never starts. Unknown creation times count as fresh.
-  const waiting = queuedAt.filter(t => t !== null && now - t >= c.pressureQueueGraceSeconds * 1000).length;
+  // A queued release counts immediately, even if GitHub omitted its timestamp.
+  const waiting = queuedAt.filter((t, i) => priorityQueued.has(i) ||
+    (t !== null && now - t >= c.pressureQueueGraceSeconds * 1000)).length;
   if (pressure && desired > active.length) {
     desired = Math.max(c.minRunners, active.length, Math.min(c.maxRunners, busy + waiting));
   }
@@ -407,9 +464,17 @@ export function plan(c, { runners, queued, queuedAt = [] }, local, host, state, 
   // takes work before the next poll may overshoot the budget briefly; cgroup
   // weights share contended CPU, and the next poll recomputes.
   const sharing = Math.max(1, Math.min(active.length + start.length, busy + queued));
-  Object.assign(state, { sharing, sharingAt: now });
+  const assignments = new Map();
+  for (const runner of runners) {
+    const slot = local.get(runner.name);
+    if (runner.busy && !runner.unavailable && Number.isSafeInteger(slot.id)) {
+      assignments.set(runner.name, { id: slot.id, priority: priorityRunners.get(runner.name) === slot.id });
+    }
+  }
+  Object.assign(state, { sharing, sharingAt: now, assignments });
   const { quota } = cpuPolicy(c, sharing, host, state);
-  return { queued, waiting, active: active.length, busy, desired, pressure: !!state.pressure, quota,
+  const quotas = slotQuotas(c, local, host, state, now, quota);
+  return { queued, waiting, priorityQueued: priorityQueued.size, quotas, active: active.length, busy, desired, pressure: !!state.pressure, quota,
     start: start.map(r => r.name), retiring: Math.max(0, active.length - desired) };
 }
 

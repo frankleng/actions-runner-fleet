@@ -16,6 +16,7 @@
   "minCpuQuotaPercent": "auto",
   "maxCpuQuotaPercent": 800,
   "pressureQueueGraceSeconds": 60,
+  "productionBranches": ["master", "release/candidate-*"],
   "labels": [
     "self-hosted",
     "Linux",
