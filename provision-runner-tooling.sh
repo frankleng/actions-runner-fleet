@@ -333,6 +333,19 @@ env_file_lines() {
   printf 'PNPM_HOME=%q\n' "${PNPM_HOME}"
   printf 'COREPACK_HOME=%q\n' "${COREPACK_HOME}"
   printf 'PULUMI_HOME=%q\n' "${PULUMI_HOME}"
+  # Keep the listener's per-runner IPC timeout across reconciles. Only copy
+  # a literal value in the runner's supported range, never shell expressions.
+  if [ -f "${ROOT_DIR}/.env" ] && [ ! -L "${ROOT_DIR}/.env" ]; then
+    awk -F= '
+      /^GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=/ { found = 1; timeout = (NF == 2 ? $2 : "") }
+      END {
+        if (timeout ~ /^[0-9]+$/ && timeout + 0 >= 30 && timeout + 0 <= 300)
+          printf "GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=%d\n", timeout
+        else if (found)
+          print "Ignoring invalid GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT in .env (expected 30-300 seconds)" >> "/dev/stderr"
+      }
+    ' "${ROOT_DIR}/.env"
+  fi
   if [ -f "${ROOT_DIR}/job-hooks/runner-job-started.sh" ]; then
     job_hook_env_lines
   fi

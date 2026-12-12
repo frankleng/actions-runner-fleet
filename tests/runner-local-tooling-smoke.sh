@@ -55,7 +55,7 @@ run_provision() {
     /bin/bash "${SCRIPT_PATH}" --root "${temp_dir}" "$@"
 }
 
-env_output="$(run_provision --dry-run --print-env)"
+env_output="$(GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=90 run_provision --dry-run --print-env)"
 manifest_output="$(run_provision --dry-run --print-manifest)"
 
 printf '%s\n' "${env_output}" | grep -q "HOME=${temp_dir}/home"
@@ -117,11 +117,34 @@ printf '%s\n' "${manifest_output}" | grep -q "RUNNER_TOOL_AWS_VERSION=2.36.22"
 printf '%s\n' "${manifest_output}" | grep -q "RUNNER_TOOL_CPULIMIT_VERSION=0.2"
 printf '%s\n' "${manifest_output}" | grep -q "RUNNER_TOOL_CCACHE_VERSION=4.14.2"
 
+# The channel timeout belongs to one runner. Never inherit a host setting,
+# evaluate a value as shell code, or copy an unsupported value.
+if grep -q '^GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=' <<< "${env_output}"; then
+  echo "unexpected channel timeout from the host"
+  exit 1
+fi
+for timeout in 29 301 '180=extra' "\$(touch ${temp_dir}/unexpected)"; do
+  printf 'GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=%s\n' "${timeout}" > "${temp_dir}/.env"
+  run_provision --write-env 2> "${temp_dir}/warning"
+  grep -q 'Ignoring invalid GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT' "${temp_dir}/warning"
+  if [ -e "${temp_dir}/unexpected" ] || grep -q '^GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=' "${temp_dir}/.env"; then
+    echo "unexpected invalid channel timeout"
+    exit 1
+  fi
+done
+for timeout in 30 300 090; do
+  printf 'GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=%s\n' 60 "${timeout}" > "${temp_dir}/.env"
+  run_provision --write-env
+  [[ "$(grep '^GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=' "${temp_dir}/.env")" == "GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=${timeout#0}" ]]
+done
+
 mkdir -p "${temp_dir}/job-hooks"
 cp "${ROOT_DIR}/overlay/runner-job-temp.sh" "${temp_dir}/job-hooks/runner-job-started.sh"
 cp "${ROOT_DIR}/overlay/runner-job-temp.sh" "${temp_dir}/job-hooks/runner-job-completed.sh"
 printf 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/custom/start.sh\nACTIONS_RUNNER_HOOK_JOB_COMPLETED=/custom/end.sh\n' > "${temp_dir}/.env"
+printf 'GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=180\n' >> "${temp_dir}/.env"
 run_provision --write-env
+grep -qx 'GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=180' "${temp_dir}/.env"
 grep -qx 'RUNNER_PREVIOUS_JOB_STARTED_HOOK=/custom/start.sh' "${temp_dir}/.env"
 grep -qx "ACTIONS_RUNNER_HOOK_JOB_STARTED=${temp_dir}/job-hooks/runner-job-started.sh" "${temp_dir}/.env"
 [ -f "${temp_dir}/.env" ]
@@ -196,6 +219,7 @@ printf 'store-dir=/somewhere/stale\ncache=/somewhere/stale\nglobal-bin-dir=/some
 mkdir -p "${temp_dir}/home/.config/pnpm"
 printf 'global-bin-dir: /somewhere/wrong/bin\nglobalDir: /somewhere/wrong/global\nprefix: /somewhere/wrong\nverify-store-integrity: true\n' > "${temp_dir}/home/.config/pnpm/config.yaml"
 run_provision --write-env
+[[ "$(grep '^GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=' "${temp_dir}/.env")" == 'GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=180' ]]
 grep -qx 'RUNNER_PREVIOUS_JOB_STARTED_HOOK=/custom/start.sh' "${temp_dir}/.env"
 grep -qx 'RUNNER_PREVIOUS_JOB_COMPLETED_HOOK=/custom/end.sh' "${temp_dir}/.env"
 grep -qx "store-dir=${pnpm_store_dir}" "${temp_dir}/home/.npmrc"

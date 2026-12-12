@@ -482,6 +482,18 @@ before `HOME`, so a job that inherited the service account's
 `./provision-runner-tooling.sh --root <runner> --write-env` to refresh an
 existing runner's `.env`; the runner applies it when it next starts.
 
+### Slow worker startup on macOS and Linux
+
+If the listener logs `Job request message sending` followed by
+`been cancelled, kill running worker` about 30 seconds after starting a worker,
+check host CPU and swap pressure. GitHub can report a disconnect when the
+job lease expires minutes later, before any steps run. To give a busy runner
+more time for the local handoff, set `GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=180`
+in that runner's `.env` and restart its service while idle. The listener uses
+this timeout for both job and cancellation messages. Provisioning preserves
+integer values from 30 to 300 seconds. Remove the line and restart to restore
+the 30-second default.
+
 ### No login-session environment
 
 A systemd user manager on a desktop host also holds the login session's
