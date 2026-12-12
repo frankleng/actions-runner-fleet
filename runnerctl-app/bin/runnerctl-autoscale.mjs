@@ -42,6 +42,7 @@ let configureAfter = false;
 let prepare = false;
 let releaseLock;
 let quitting = false;
+let stopDockerMemory;
 let sleeper;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--config' && args[i + 1]) configPath = path.resolve(args[++i]);
@@ -488,6 +489,10 @@ try {
     const etags = new Map();
     let githubNotBefore = 0;
     const reportHealth = apply && watch;
+    if (apply && watch && process.platform === 'linux') {
+      const { watchDockerMemory } = await import('../lib/runnerctl-docker-memory.mjs');
+      stopDockerMemory = watchDockerMemory(root, () => c);
+    }
     // A restart keeps the failure clocks running, so a crash loop still alerts.
     if (reportHealth) health = await readJson(healthPath).catch(() => null);
     if (apply) {
@@ -619,6 +624,7 @@ try {
   process.exitCode = 1;
 } finally {
   // A signal already aborted any download; a one-off poll lets its check finish.
+  await stopDockerMemory?.();
   await updateTask;
   if (releaseLock) await releaseLock();
   if (configureAfter) {

@@ -11,6 +11,7 @@
   "lowLoad": 0.6,
   "highLoad": 1,
   "minFreeMemoryPercent": 10,
+  "dockerMemoryGiB": 20,
   "cpuBudgetPercent": 80,
   "pressureCpuBudgetPercent": 30,
   "minCpuQuotaPercent": "auto",

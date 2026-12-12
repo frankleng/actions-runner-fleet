@@ -851,6 +851,7 @@ hosts can claim queued jobs first.
 | `intervalSeconds` | 60 | Delay between polls; minimum 15 seconds |
 | `cooldownSeconds` | 120 | Accepted for compatibility; ignored. Ephemeral listeners are consumed per job, so growth is never delayed |
 | `lowLoad` / `highLoad` | 0.6 / 1.0 | One-minute load average divided by available logical CPUs; on Windows, the busy CPU fraction between polls |
+| `dockerMemoryGiB` | 20 | Per Linux Actions job container, plus at most 2 GiB swap |
 | `minFreeMemoryPercent` | 10 | Block growth and reduce CPU budget below this available-memory level |
 | `cpuBudgetPercent` | 80 | Normal pool CPU budget as a percentage of host CPU capacity |
 | `pressureCpuBudgetPercent` | 30 | Pool CPU budget under host pressure |
@@ -907,8 +908,15 @@ snapshot. Parked services are small local supervisors with no job listener or
 active GitHub registration. Minimum capacity is replenished at the next
 successful poll with enough memory, so a short gap after simultaneous completions is expected.
 
-Linux CPU quotas cover service processes and their children; Docker
-daemon-owned containers require their own resource limits. macOS uses the
+Linux CPU quotas cover service processes and their children. The applying Linux
+controller checks the local Docker daemon every five seconds, independently of
+GitHub polling. It limits running Actions job containers whose /__w mount is
+the exact _work directory of a configured runner. Stricter workflow limits
+remain in force. Containers can run briefly before the first check. For a limit
+at creation, also set the workflow's container options. The controller needs
+the Docker CLI and access to /var/run/docker.sock. It skips hosts without
+that socket. Independent services, remote daemons and containers without the
+workspace mount are outside this policy. Size pool concurrency separately. macOS uses the
 kit's existing process CPU limiter, which is best effort. Windows job object
 caps cover every process the service starts. Load average includes
 waiting work, and free-memory measurements are conservative. Tune thresholds

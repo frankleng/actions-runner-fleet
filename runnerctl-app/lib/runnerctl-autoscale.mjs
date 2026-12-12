@@ -26,7 +26,7 @@ export function validateConfig(raw, hardware) {
   const bounds = hardwareRunnerBounds(hardware);
   const defaults = { minRunners: bounds.minRunners, maxRunners: bounds.maxRunners, intervalSeconds: 60,
     cooldownSeconds: 120, lowLoad: 0.6, highLoad: 1,
-    minFreeMemoryPercent: 10, cpuBudgetPercent: 80, pressureCpuBudgetPercent: 30,
+    dockerMemoryGiB: 20, minFreeMemoryPercent: 10, cpuBudgetPercent: 80, pressureCpuBudgetPercent: 30,
     minCpuQuotaPercent: hardwareMinCpuQuota(hardware?.cpus), maxCpuQuotaPercent: 800, pressureQueueGraceSeconds: 60 };
   const allowed = new Set([...Object.keys(defaults), 'scope', 'target', 'repositories', 'runners', 'labels', 'runnerGroupId', 'baselineRunners',
     'runnerUpdates', 'runnerVersion', 'productionBranches']);
@@ -68,7 +68,7 @@ export function validateConfig(raw, hardware) {
   for (const key of Object.keys(defaults)) {
     if (!Number.isFinite(c[key]) || c[key] <= 0 || (!['lowLoad', 'highLoad'].includes(key) && !Number.isSafeInteger(c[key]))) fail();
   }
-  if (c.minRunners > c.maxRunners || c.maxRunners > c.runners.length + c.baselineRunners.length || c.baselineRunners.length > c.minRunners || c.intervalSeconds < 15 ||
+  if (c.dockerMemoryGiB > 1048576 || c.minRunners > c.maxRunners || c.maxRunners > c.runners.length + c.baselineRunners.length || c.baselineRunners.length > c.minRunners || c.intervalSeconds < 15 ||
       c.lowLoad >= c.highLoad ||
       c.minCpuQuotaPercent > c.maxCpuQuotaPercent || c.pressureCpuBudgetPercent > c.cpuBudgetPercent ||
       [c.minFreeMemoryPercent, c.cpuBudgetPercent, c.pressureCpuBudgetPercent].some(v => v > 100)) fail();

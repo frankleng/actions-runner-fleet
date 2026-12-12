@@ -78,6 +78,7 @@ runnerctl-app/bin/runnerctl-stats.mjs
 runnerctl-app/lib/runnerctl-autoscale-service.mjs
 runnerctl-app/lib/runnerctl-autoscale.mjs
 runnerctl-app/lib/runnerctl-core.mjs
+runnerctl-app/lib/runnerctl-docker-memory.mjs
 runnerctl-app/lib/runnerctl-health.mjs
 runnerctl-app/lib/runnerctl-metrics.mjs
 runnerctl-app/lib/runnerctl-platform.mjs

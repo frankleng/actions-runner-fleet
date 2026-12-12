@@ -64,6 +64,7 @@
 !runnerctl-app/lib/runnerctl-autoscale-service.mjs
 !runnerctl-app/lib/runnerctl-autoscale.mjs
 !runnerctl-app/lib/runnerctl-core.mjs
+!runnerctl-app/lib/runnerctl-docker-memory.mjs
 !runnerctl-app/lib/runnerctl-health.mjs
 !runnerctl-app/lib/runnerctl-metrics.mjs
 !runnerctl-app/lib/runnerctl-platform.mjs
@@ -77,6 +78,7 @@
 !runnerctl-app/tests/runnerctl-autoscale-worker.test.mjs
 !runnerctl-app/tests/runnerctl-autoscale.test.mjs
 !runnerctl-app/tests/runnerctl-core.test.mjs
+!runnerctl-app/tests/runnerctl-docker-memory.test.mjs
 !runnerctl-app/tests/runnerctl-health.test.mjs
 !runnerctl-app/tests/runnerctl-metrics.test.mjs
 !runnerctl-app/tests/runnerctl-runner-update.test.mjs
