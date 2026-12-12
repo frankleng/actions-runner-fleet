@@ -120,9 +120,6 @@ async function localRunners(c) {
       result.set(name, { directory, running: status === 'running', quota, id: metadata.agentId, active: status === 'running', phase: 'baseline', baseline: true });
       continue;
     }
-    const inflight = await readJson(path.join(directory, '.autoscale-inflight.json'));
-    const request = await readJson(path.join(directory, '.autoscale-request.json'));
-    const runner = await readJson(path.join(directory, '.runner'));
     const generation = await readJson(path.join(directory, '.autoscale-generation.json'));
     const phase = (await readJson(path.join(directory, '.autoscale-state.json'), { phase: 'ready' })).phase;
     if (!['running', 'ready', 'blocked'].includes(phase)) throw new AutoscaleError('Invalid slot state');
@@ -141,10 +138,23 @@ async function localRunners(c) {
         result.set(name, { directory, running: status === 'running', quota, active: true, phase, unavailable: true, runnerVersion, rebooted: diagnosis });
         continue;
       }
-      if (diagnosis.cause !== 'deprecated-runner') throw new AutoscaleError('Slot blocked; inspect its local lifecycle files');
+      if (diagnosis.cause !== 'deprecated-runner') {
+        // The worker writes 'blocked' only after its listener has exited. A
+        // truncated handoff must not hide that marker. Keep the slot isolated,
+        // and reserve capacity if another generation could be pending.
+        const files = await fs.readdir(directory);
+        const parked = !['.autoscale-request.json', '.autoscale-request.tmp', '.autoscale-reservation.json',
+          SLOT_UPDATE_JOURNAL, SLOT_RECOVERY_JOURNAL].some(leaf => files.includes(leaf));
+        result.set(name, { active: true, phase, unavailable: true, parked });
+        continue;
+      }
       result.set(name, { directory, running: status === 'running', quota, active: true, phase, unavailable: true, runnerVersion, deprecated: diagnosis });
       continue;
     }
+    // Follow the worker's request -> inflight rename so a handoff cannot disappear between reads.
+    const request = await readJson(path.join(directory, '.autoscale-request.json'));
+    const inflight = await readJson(path.join(directory, '.autoscale-inflight.json'));
+    const runner = await readJson(path.join(directory, '.runner'));
     if (await fs.access(path.join(directory, SLOT_UPDATE_JOURNAL)).then(() => true, () => false)) {
       // A runner roll was interrupted; only finishing it returns the slot to service.
       if (inflight || request || runner || phase !== 'ready') throw new AutoscaleError('Slot blocked; inspect its local lifecycle files');
@@ -531,7 +541,7 @@ try {
         }
         const data = await snapshot(c, api, local);
         Object.assign(poll, { githubOk: true, observed: { queued: data.queued, online: data.online, busy: data.runners.filter(r => r.busy).length } });
-        const remoteUnavailable = data.runners.filter(r => r.unavailable).length;
+        const remoteUnavailable = data.runners.filter(r => r.unavailable && !local.get(r.name).unavailable).length;
         if (remoteUnavailable) console.error(`${remoteUnavailable} remote slot identity check(s) failed; affected slots will not receive registrations`);
         const p = plan(c, data, local, host, state, Date.now());
         let started = 0;

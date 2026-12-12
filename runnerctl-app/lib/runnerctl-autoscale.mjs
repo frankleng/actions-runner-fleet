@@ -290,6 +290,7 @@ export async function snapshot(c, api, local) {
   const runners = [...c.baselineRunners, ...c.runners].map(name => {
     const matches = remote.filter(r => r.name === name);
     const slot = local.get(name);
+    if (slot.parked && !matches.length) return { name, registered: false, unavailable: true, busy: false };
     if (slot.unavailable || matches.length > 1) return { name, registered: true, unavailable: true, busy: false };
     const r = matches[0];
     if (slot.baseline && !r) return { name, registered: true, unavailable: true, busy: false };
@@ -376,7 +377,12 @@ export function plan(c, { runners, queued, queuedAt = [] }, local, host, state, 
     throw new AutoscaleError('Host metrics unavailable');
   }
   // Local lifecycle files are authoritative. A missing/stale GitHub row never means it is safe to stop a process.
-  const active = runners.filter(r => local.get(r.name).active);
+  // Only a confirmed parked supervisor with no matching registration frees
+  // capacity. Unknown local failures and ambiguous remote identities still count.
+  const active = runners.filter(r => {
+    const slot = local.get(r.name);
+    return slot.active && !(slot.parked && r.registered === false);
+  });
   const busy = runners.filter(r => r.busy).length;
   let desired = Math.max(c.minRunners, Math.min(c.maxRunners, busy + queued));
   // Runner jobs raise host load themselves, so only latched pressure (not "not idle") holds growth back.

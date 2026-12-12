@@ -896,7 +896,10 @@ even when GitHub authentication or queue monitoring fails. API failures leave
 runner counts alone; local
 operation failures can leave earlier operations in that poll applied. Failed
 listeners are parked as blocked and their consumed credentials are never
-replayed, including after a supervisor restart. An ambiguous registration
+replayed, including after a supervisor restart. When a blocked supervisor has
+no pending request, reservation or maintenance operation and GitHub lists no
+registration for it, the controller can start a spare slot within the configured
+maximum. The blocked slot stays parked for recovery. An ambiguous registration
 request leaves a reservation requiring local recovery; definite HTTP
 rejections permit a fresh attempt on a later poll. Inspect local `_diag` logs and lifecycle files,
 confirm no job/listener remains, and resolve any orphan GitHub registration
