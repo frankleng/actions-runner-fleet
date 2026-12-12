@@ -42,6 +42,20 @@ test('memory pressure blocks growth even with low CPU load', () => {
   assert.equal(p.start.length, 0);
   assert.equal(p.pressure, true);
 });
+test('memory reserve protects busy workers even below the warm minimum, then replenishes', () => {
+  const f = fixture(2, 2, 1);
+  f.data.queuedAt = [0];
+  f.data.priorityQueued = new Set([0]);
+  const state = {};
+  for (const freeMemoryPercent of [0, f.c.minFreeMemoryPercent - 1]) {
+    const p = plan(f.c, f.data, f.local, { ...f.host, freeMemoryPercent }, state, 600000);
+    assert.deepEqual(p.start, []);
+    assert.equal(p.desired, 2);
+    assert.equal(p.retiring, 0);
+  }
+  const recovered = plan(f.c, f.data, f.local, f.host, state, 610000);
+  assert.equal(recovered.start.length, f.c.minRunners - 2);
+});
 test('under CPU pressure, jobs queued past the grace period still get runners', () => {
   const f = fixture(6, 6, 4);
   const now = 600000;

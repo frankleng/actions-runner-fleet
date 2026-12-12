@@ -452,7 +452,9 @@ export function plan(c, { runners, queued, queuedAt = [], priorityQueued = new S
     desired = Math.max(c.minRunners, active.length, Math.min(c.maxRunners, busy + waiting));
   }
   // Low memory still blocks growth outright: an out-of-memory kill fails jobs already running.
-  if (host.freeMemoryPercent < c.minFreeMemoryPercent && desired > active.length) desired = Math.max(c.minRunners, active.length);
+  if (host.freeMemoryPercent < c.minFreeMemoryPercent) {
+    desired = Math.min(desired, active.length);
+  }
   // Ephemeral listeners are consumed per job; delaying growth only leaves queued jobs waiting.
   const target = desired;
   const start = runners.filter(r => !r.unavailable && !local.get(r.name).unavailable && !local.get(r.name).active && local.get(r.name).phase === 'ready' && !r.registered)

@@ -892,7 +892,9 @@ because contention only slows a job while a job with no runner never starts.
 Low memory still blocks growth outright. It leaves pressure, restoring the normal budget
 and growth, below the low load threshold when memory is available. Between
 thresholds, it retains the previous pressure state, so a host that was not
-under pressure keeps growing. The minimum count remains a floor under pressure.
+under pressure keeps growing. The warm minimum still applies under CPU pressure. Below the memory reserve,
+even warm replacements wait until memory recovers. The controller checks available
+memory after polling GitHub and before each registration. Active jobs continue.
 A minimum per-runner quota can make the total exceed the pool budget; these
 are policy targets, not an aggregate cgroup limit. On a 16-CPU host with 16
 busy runners, the budget alone would allow each 80% of one CPU normally and 30%
@@ -903,7 +905,7 @@ listening for its first job remains available until it gets and finishes that
 job, even if demand falls meanwhile. It is never killed based on an idle
 snapshot. Parked services are small local supervisors with no job listener or
 active GitHub registration. Minimum capacity is replenished at the next
-successful poll, so a short gap after simultaneous completions is expected.
+successful poll with enough memory, so a short gap after simultaneous completions is expected.
 
 Linux CPU quotas cover service processes and their children; Docker
 daemon-owned containers require their own resource limits. macOS uses the

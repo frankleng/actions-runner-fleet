@@ -546,7 +546,9 @@ try {
         Object.assign(poll, { githubOk: true, observed: { queued: data.queued, online: data.online, busy: data.runners.filter(r => r.busy).length } });
         const remoteUnavailable = data.runners.filter(r => r.unavailable && !local.get(r.name).unavailable).length;
         if (remoteUnavailable) console.error(`${remoteUnavailable} remote slot identity check(s) failed; affected slots will not receive registrations`);
-        const p = plan(c, data, local, host, state, Date.now());
+        // The GitHub poll may take long enough for running jobs to consume the reserve.
+        const currentHost = hostSample();
+        const p = plan(c, data, local, currentHost, state, Date.now());
         let started = 0;
 
         if (apply && !quitting) {
@@ -566,6 +568,11 @@ try {
             try {
             // Start only the parked supervisor, never a reused listener identity.
             if (!slot.running) await command('./svc.sh', ['start'], slot.directory);
+            // Earlier registrations in this batch may already be running builds.
+            if (hostSample().freeMemoryPercent < c.minFreeMemoryPercent) {
+              console.error('Memory reserve reached during registration; deferring remaining starts');
+              break;
+            }
             await publishGeneration(c, name, slot, api);
             started++;
             if (p.desired > (state.grantedTarget || c.minRunners)) state.lastScale = Date.now();
@@ -585,7 +592,8 @@ try {
           busy: p.busy, desired: p.desired, pressure: p.pressure, cpuQuotaPercent: p.quota,
           productionQueued: p.priorityQueued, productionBusy: p.quotas.priority,
           productionCpuQuotaPercent: p.quotas.production, backgroundCpuQuotaPercent: p.quotas.regular,
-          loadPerCpu: Math.round(host.load * 100) / 100, plannedStarts: p.start.length,
+          freeMemoryPercent: Math.round(currentHost.freeMemoryPercent * 100) / 100,
+          loadPerCpu: Math.round(currentHost.load * 100) / 100, plannedStarts: p.start.length,
           retiring: p.retiring, started, ...(Number.isFinite(api.rate.remaining) ? { rateRemaining: api.rate.remaining } : {}),
           ...(target ? { runnerTarget: target.version, outdated: [...local.values()].filter(s => outdated(s, target)).length } : {}) }));
       } catch (error) {
