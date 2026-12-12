@@ -338,6 +338,19 @@ fi
     await writeFile(join(root, 'runners.tsv'), registry.join('\n'));
     await writeFile(join(root, 'mock-api.mjs'), `
       import { appendFile } from 'node:fs/promises';
+      import { promises as fs } from 'node:fs';
+      import { join } from 'node:path';
+      if (process.env.AUTOSCALE_TEST_CONSUME) {
+        const read = fs.readFile;
+        const dir = process.env.AUTOSCALE_TEST_CONSUME;
+        fs.readFile = async (file, ...args) => {
+          if (file === join(dir, '.autoscale-request.json')) {
+            await fs.rename(file, join(dir, '.autoscale-inflight.json'));
+            await fs.writeFile(join(dir, '.autoscale-state.json'), JSON.stringify({ phase: 'running' }));
+          }
+          return read(file, ...args);
+        };
+      }
       globalThis.fetch = async (url, options) => {
         if (process.env.AUTOSCALE_TEST_FAIL_API) return { ok: false, status: 403 };
         if (options.headers.Authorization !== 'Bearer private-test-value') throw new Error('auth missing');
@@ -350,7 +363,7 @@ fi
           if (process.env.AUTOSCALE_TEST_FAIL_POST) throw new Error('private-server-error');
           return { ok: true, json: async () => (${JSON.stringify(jitResponse())}) };
         }
-        const runners = (process.env.AUTOSCALE_TEST_ORPHAN ? [1, 2] : [1]).map(i => ({ id: i, name: 'runner-' + i, status: i === 1 ? 'online' : 'offline', busy: i === 1, labels: [{ name: 'self-hosted' }] }));
+        const runners = (process.env.AUTOSCALE_TEST_EMPTY_POOL ? [] : process.env.AUTOSCALE_TEST_ORPHAN ? [1, 2] : [1]).map(i => ({ id: i, name: 'runner-' + i, status: i === 1 ? 'online' : 'offline', busy: i === 1, labels: [{ name: 'self-hosted' }] }));
         const data = url.includes('/runners?') ? { runners, total_count: runners.length } :
           url.includes('/jobs?') ? { jobs: [{ id: 1, status: 'queued', labels: ['self-hosted'] }], total_count: 1 } :
           { workflow_runs: url.includes('status=queued') ? [{ id: 1 }] : [], total_count: url.includes('status=queued') ? 1 : 0 };
@@ -370,6 +383,40 @@ fi
     await assert.rejects(exec(process.execPath, [...args, '--prepare'], { env }), error => error.stderr.includes('existing persistent runners will not be modified'));
     await rm(join(root, 'operations'), { force: true });
     await writeFile(slotIdentity, identity);
+    // A crash can leave an empty handoff and registration. Only a parked
+    // supervisor with no GitHub registration frees room for a spare listener.
+    const parked = join(root, 'runner-1');
+    const registration = await readFile(join(parked, '.runner'));
+    await writeFile(join(root, 'autoscale.json'), JSON.stringify({ ...c, maxRunners: 1 }));
+    await writeFile(join(parked, '.autoscale-inflight.json'), '');
+    await writeFile(join(parked, '.runner'), '');
+    const preview = async (phase, emptyPool) => {
+      await writeFile(join(parked, '.autoscale-state.json'), JSON.stringify({ phase }));
+      const run = await exec(process.execPath, [...args, '--dry-run'], {
+        env: { ...env, AUTOSCALE_TEST_EMPTY_POOL: emptyPool },
+      });
+      return JSON.parse(run.stdout).plannedStarts;
+    };
+    assert.equal(await preview('running', '1'), 0);
+    assert.equal(await preview('blocked', ''), 0);
+    assert.equal(await preview('blocked', '1'), 1);
+    await writeFile(join(parked, '.autoscale-request.json'), '{}');
+    assert.equal(await preview('blocked', '1'), 0);
+    for (const file of ['.autoscale-inflight.json', '.autoscale-state.json', '.autoscale-request.json']) {
+      await rm(join(parked, file));
+    }
+    // The supervisor takes the request during the poll. The new listener
+    // already occupies the only allowed place even before it writes .runner.
+    await rm(join(parked, '.runner'));
+    await writeFile(join(parked, '.autoscale-request.json'), JSON.stringify({ '.runner': registration.toString() }));
+    const consuming = await exec(process.execPath, [...args, '--dry-run'], {
+      env: { ...env, AUTOSCALE_TEST_CONSUME: parked },
+    });
+    assert.equal(JSON.parse(consuming.stdout).plannedStarts, 0);
+    await rm(join(parked, '.autoscale-inflight.json'));
+    await rm(join(parked, '.autoscale-state.json'));
+    await writeFile(join(parked, '.runner'), registration);
+    await writeFile(join(root, 'autoscale.json'), JSON.stringify(c));
     const dry = await exec(process.execPath, [...args, '--dry-run'], { env });
     assert.equal(JSON.parse(dry.stdout).mode, 'dry-run');
     await assert.rejects(access(join(root, 'operations')));
