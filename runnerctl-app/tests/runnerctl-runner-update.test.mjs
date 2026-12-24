@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { validateConfig } from '../lib/runnerctl-autoscale.mjs';
 import { findProblems } from '../lib/runnerctl-health.mjs';
 import { releaseCandidate, checkDue, checkForUpdate, rollSlot, diagnoseBlockedSlot, orphanDecision, pruneImages, compareVersions, runnerFilesVersion,
-  readyTarget, buildImage, imageValid, clearRecoveredGeneration, finishRecovery, CHECK_INTERVAL_MS, FORCED_CHECK_INTERVAL_MS, UpdateRefusal,
+  readyTarget, buildImage, imageValid, clearRecoveredGeneration, finishRecovery, rollAttempts, CHECK_INTERVAL_MS, FORCED_CHECK_INTERVAL_MS, UpdateRefusal,
   runnerPlatform, archiveName, imageName } from '../lib/runnerctl-runner-update.mjs';
 
 const exec = promisify(execFile);
@@ -21,7 +21,13 @@ const exists = file => fs.access(file).then(() => true, () => false);
 const config = (extra = {}) => validateConfig({ scope: 'organization', target: 'example-org', labels: ['self-hosted'], runnerGroupId: 1,
   repositories: ['example-org/example-repo'], runners: ['runner-1', 'runner-2', 'runner-3'], minRunners: 1, maxRunners: 3, ...extra }, { cpus: 8, memoryBytes: 64 * 2 ** 30 });
 
-async function tempDir(prefix) { return fs.mkdtemp(path.join(tmpdir(), prefix)); }
+const tempDirs = [];
+async function tempDir(prefix) {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), prefix));
+  tempDirs.push(directory);
+  return directory;
+}
+after(() => Promise.all(tempDirs.map(directory => fs.rm(directory, { recursive: true, force: true }))));
 // Runner files as the release archive ships them, tagged with a version.
 async function runnerFiles(directory, version, marker = version) {
   await fs.mkdir(path.join(directory, 'bin'), { recursive: true });
@@ -240,6 +246,9 @@ test('an interrupted roll finishes on the new version, and an unprovable one fai
 });
 
 const stamp = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15) + '-utc.log';
+// GitHub's refusal once it has dropped a runner that stopped answering.
+const DELETED = '[2026-12-22 12:05:50Z ERR  Terminal] WRITE ERROR: Failed to create a session. The runner registration has been deleted from the server, please re-configure. ' +
+  'Runner registrations are automatically deleted for runners that have not connected to the service recently.\n';
 async function blockedSlot(root, dirName, version, { agentId = 11, log = 'deprecated', worker = false, extraLog = false, name = dirName } = {}) {
   const directory = await slot(root, dirName, version);
   const runner = JSON.stringify({ agentName: name, agentId, ephemeral: true, gitHubUrl: 'https://github.com/example-org' });
@@ -255,7 +264,12 @@ async function blockedSlot(root, dirName, version, { agentId = 11, log = 'deprec
   await fs.writeFile(diag(`Worker_${stamp(started - 3600000)}`), 'old job');
   const deprecation = `[x ERR  Terminal] WRITE ERROR: An error occurred: Runner version v${version} is deprecated and cannot receive messages.\n`;
   const text = { deprecated: `Session created.\n${deprecation}`, job: `Session created.\nRunning job: build\nJob build completed with result: Canceled\n${deprecation}`,
-    other: 'Session created.\nAn error occurred: Access denied\n' }[log];
+    other: 'Session created.\nAn error occurred: Access denied\n',
+    deleted: `Session created.\n${DELETED}`,
+    deletedJob: `Session created.\nRunning job: build\n${DELETED}Job build completed with result: Abandoned\n`,
+    deletedDeprecated: `Session created.\n${DELETED}${deprecation}`,
+    // A job's own name reaches the listener log; it is not GitHub's refusal.
+    deletedJobName: `Session created.\n[x INFO Terminal] WRITE LINE: x: Running job: ${DELETED}` }[log];
   await fs.writeFile(diag(`Runner_${stamp(started)}`), text);
   if (worker) await fs.writeFile(diag(`Worker_${stamp(started + 1000)}`), 'job');
   if (extraLog) await fs.writeFile(diag(`Runner_${stamp(started + 5000)}`), text);
@@ -345,6 +359,36 @@ test('a generation cut off by a host restart counts as reboot-blocked, job or no
   // The shared proof still applies: a pending request keeps it manual.
   await fs.writeFile(path.join(rebooted, '.autoscale-request.json'), '{}');
   assert.deepEqual(await diagnoseBlockedSlot(rebooted, { bootMs }), { cause: 'unknown' });
+});
+
+test('a listener GitHub refused because its registration was deleted counts as recoverable, job or not', async () => {
+  const root = await tempDir('runner-deleted-');
+  const cause = async directory => { const { handedOffAt, ...diagnosis } = await diagnoseBlockedSlot(directory); return diagnosis; };
+  const idle = await blockedSlot(root, 'runner-1', OLD, { log: 'deleted' });
+  assert.deepEqual(await cause(idle), { cause: 'registration-deleted', agentId: 11 });
+  const handedOffAt = (await fs.stat(path.join(idle, '.autoscale-inflight.json'))).mtimeMs;
+  assert.equal((await diagnoseBlockedSlot(idle)).handedOffAt, handedOffAt);
+  // The worker parks only after the listener and its job have ended.
+  const lostJob = await blockedSlot(root, 'runner-2', OLD, { log: 'deletedJob', worker: true });
+  assert.deepEqual(await cause(lostJob), { cause: 'registration-deleted', agentId: 11 });
+  const cases = [
+    ['other failure', { log: 'other' }],
+    ['the text only appears in a job name', { log: 'deletedJobName' }],
+    ['refused for a deprecated version too', { log: 'deletedDeprecated', worker: true }],
+    ['two listeners in one generation', { log: 'deleted', extraLog: true }],
+  ];
+  for (const [index, [label, options]] of cases.entries()) {
+    assert.deepEqual(await cause(await blockedSlot(root, `case-${index}`, OLD, options)), { cause: 'unknown' }, label);
+  }
+  // Only this generation's log counts, and anything pending keeps it manual.
+  const earlier = await blockedSlot(root, 'runner-3', OLD, { log: 'other' });
+  await fs.writeFile(path.join(earlier, '_diag', `Runner_${stamp(Date.now() - 3600000)}`), DELETED);
+  assert.deepEqual(await cause(earlier), { cause: 'unknown' });
+  for (const leaf of ['.autoscale-request.json', '.autoscale-reservation.json', '.autoscale-update.json']) {
+    await fs.writeFile(path.join(idle, leaf), '{}');
+    assert.deepEqual(await cause(idle), { cause: 'unknown' }, leaf);
+    await fs.rm(path.join(idle, leaf));
+  }
 });
 
 test('orphan registrations are removed only when offline, idle, and the same registration', () => {
@@ -478,8 +522,8 @@ esac
   assert.ok(!second.stdout.includes('private-test-value') && !second.stderr.includes('private-test-value'));
 });
 
-test('controller recovers reboot-blocked slots once GitHub lists them offline and idle, without replaying credentials', { timeout: 60000 }, async () => {
-  const root = await tempDir('runner-reboot-cli-');
+// Run one real controller poll against stand-in slots, service manager, and GitHub.
+async function pollController(root, c, slots, runners, { uptime = null, busyOnceStopped = null, failCopies = false } = {}) {
   for (const file of ['bin/runnerctl-autoscale.mjs', 'lib/runnerctl-core.mjs', 'lib/runnerctl-autoscale.mjs', 'lib/runnerctl-autoscale-service.mjs',
     'lib/runnerctl-platform.mjs', 'lib/runnerctl-runner-update.mjs']) {
     await fs.mkdir(path.join(root, 'runnerctl-app', path.dirname(file)), { recursive: true });
@@ -487,21 +531,8 @@ test('controller recovers reboot-blocked slots once GitHub lists them offline an
   }
   await fs.cp(new URL('../../overlay', import.meta.url), path.join(root, 'overlay'), { recursive: true });
   await fs.copyFile(new URL('../../platform.sh', import.meta.url), path.join(root, 'platform.sh'));
-  const c = config({ lowLoad: 1000, highLoad: 2000, minFreeMemoryPercent: 1, minRunners: 2, maxRunners: 4, runnerUpdates: 'off',
-    runners: ['runner-1', 'runner-2', 'runner-3', 'runner-4'] });
   await fs.writeFile(path.join(root, 'autoscale.json'), JSON.stringify(c));
-  // The stand-in moves the boot an hour ahead, so files written now predate it.
-  const bootMs = Date.now() + 3600000;
-  const idleAtGitHub = await blockedSlot(root, 'runner-1', NEW, { agentId: 11, log: 'job' });
-  const busyAtGitHub = await blockedSlot(root, 'runner-2', NEW, { agentId: 12, log: 'job' });
-  const manual = await blockedSlot(root, 'runner-3', NEW, { agentId: 13, log: 'other' });
-  // runner-4 looks rebooted, but a later generation was recorded for it.
-  const mismatched = await blockedSlot(root, 'runner-4', NEW, { agentId: 14, log: 'job' });
-  await fs.writeFile(path.join(mismatched, '.autoscale-generation.json'), JSON.stringify({ id: 15 }));
-  for (const directory of [idleAtGitHub, busyAtGitHub, mismatched]) await predate(directory, bootMs);
-  // runner-3's listener ran after the boot.
-  await fs.writeFile(path.join(manual, '_diag', `Runner_${stamp(bootMs + 60000)}`), 'Session created.\n');
-  for (const directory of [idleAtGitHub, busyAtGitHub, manual, mismatched]) {
+  for (const directory of slots) {
     await fs.writeFile(path.join(directory, '.service'), 'installed');
     await fs.writeFile(path.join(directory, '.cpu-quota'), '100');
     await fs.writeFile(path.join(directory, 'svc.sh'), `#!/bin/sh
@@ -514,34 +545,59 @@ esac
 `);
     await fs.chmod(path.join(directory, 'svc.sh'), 0o700);
   }
-  await fs.writeFile(path.join(root, 'runners.tsv'), [idleAtGitHub, busyAtGitHub, manual, mismatched].map(d => `${path.basename(d)}\t${d}`).join('\n'));
+  await fs.writeFile(path.join(root, 'runners.tsv'), slots.map(d => `${path.basename(d)}\t${d}`).join('\n'));
   await fs.writeFile(path.join(root, 'mock-api.mjs'), `
-    import { appendFile } from 'node:fs/promises';
+    import { appendFile, readFile } from 'node:fs/promises';
     import os from 'node:os';
-    os.uptime = () => -3600;
+    ${uptime === null ? '' : `os.uptime = () => ${uptime};`}
     const log = line => appendFile(${JSON.stringify(path.join(root, 'operations'))}, line + '\\n');
     globalThis.fetch = async (url, options = {}) => {
       if (options.headers?.Authorization !== 'Bearer private-test-value') throw new Error('auth missing');
       if (options.method === 'DELETE') { await log('delete ' + url.split('/').pop()); return new Response(null, { status: 204 }); }
       if (options.method === 'POST') { await log('register ' + JSON.parse(options.body).name); return new Response('{}', { status: 422 }); }
-      const runners = [{ id: 11, name: 'runner-1', status: 'offline', busy: false, labels: [{ name: 'self-hosted' }] },
-        { id: 12, name: 'runner-2', status: 'offline', busy: true, labels: [{ name: 'self-hosted' }] },
-        { id: 13, name: 'runner-3', status: 'offline', busy: false, labels: [{ name: 'self-hosted' }] },
-        { id: 14, name: 'runner-4', status: 'offline', busy: false, labels: [{ name: 'self-hosted' }] }];
+      const runners = ${JSON.stringify(runners.map(r => ({ labels: [{ name: 'self-hosted' }], ...r })))};
+      // GitHub can report a job on a runner after the poll's first listing.
+      const late = ${JSON.stringify(busyOnceStopped)};
+      if (late && (await readFile(${JSON.stringify(path.join(root, 'operations'))}, 'utf8').catch(() => '')).includes('stop ' + late)) {
+        for (const runner of runners) if (runner.name === late) runner.busy = true;
+      }
       const data = url.includes('/runners?') ? { runners, total_count: runners.length } : { workflow_runs: [], total_count: 0 };
       return new Response(JSON.stringify(data));
     };
   `);
   await fs.mkdir(path.join(root, 'test-bin'));
   await fs.writeFile(path.join(root, 'test-bin/systemctl'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  // A full disk fails the copy that stages new runner files.
+  if (failCopies) await fs.writeFile(path.join(root, 'test-bin/cp'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   const env = { ...process.env, PATH: path.join(root, 'test-bin') + ':' + process.env.PATH, RUNNER_AUTOSCALE_TOKEN: 'private-test-value' };
   const args = ['--import', path.join(root, 'mock-api.mjs'), path.join(root, 'runnerctl-app/bin/runnerctl-autoscale.mjs'), '--apply', '--once'];
   // The stand-in rejects the registration that follows, so the poll may exit non-zero.
   const run = await exec(process.execPath, args, { env }).catch(error => error);
+  const ops = (await fs.readFile(path.join(root, 'operations'), 'utf8').catch(() => '')).trim().split('\n');
+  return { run, ops };
+}
+
+test('controller recovers reboot-blocked slots once GitHub lists them offline and idle, without replaying credentials', { timeout: 60000 }, async () => {
+  const root = await tempDir('runner-reboot-cli-');
+  const c = config({ lowLoad: 1000, highLoad: 2000, minFreeMemoryPercent: 1, minRunners: 2, maxRunners: 4, runnerUpdates: 'off',
+    runners: ['runner-1', 'runner-2', 'runner-3', 'runner-4'] });
+  // The stand-in moves the boot an hour ahead, so files written now predate it.
+  const bootMs = Date.now() + 3600000;
+  const idleAtGitHub = await blockedSlot(root, 'runner-1', NEW, { agentId: 11, log: 'job' });
+  const busyAtGitHub = await blockedSlot(root, 'runner-2', NEW, { agentId: 12, log: 'job' });
+  const manual = await blockedSlot(root, 'runner-3', NEW, { agentId: 13, log: 'other' });
+  // runner-4 looks rebooted, but a later generation was recorded for it.
+  const mismatched = await blockedSlot(root, 'runner-4', NEW, { agentId: 14, log: 'job' });
+  await fs.writeFile(path.join(mismatched, '.autoscale-generation.json'), JSON.stringify({ id: 15 }));
+  for (const directory of [idleAtGitHub, busyAtGitHub, mismatched]) await predate(directory, bootMs);
+  // runner-3's listener ran after the boot.
+  await fs.writeFile(path.join(manual, '_diag', `Runner_${stamp(bootMs + 60000)}`), 'Session created.\n');
+  const { run, ops } = await pollController(root, c, [idleAtGitHub, busyAtGitHub, manual, mismatched], [
+    { id: 11, name: 'runner-1', status: 'offline', busy: false }, { id: 12, name: 'runner-2', status: 'offline', busy: true },
+    { id: 13, name: 'runner-3', status: 'offline', busy: false }, { id: 14, name: 'runner-4', status: 'offline', busy: false }], { uptime: -3600 });
   assert.ok(run.stderr.includes('1 slot(s) recovered after a host restart'), run.stderr);
   assert.ok(run.stderr.includes('1 slot(s) cut off by a host restart wait for GitHub'), run.stderr);
   assert.ok(run.stderr.includes('1 slot(s) cut off by a host restart could not be recovered'), run.stderr);
-  const ops = (await fs.readFile(path.join(root, 'operations'), 'utf8')).trim().split('\n');
   // Only the idle orphan is removed; the busy one and the unproven slot are untouched.
   assert.ok(ops.includes('delete 11'));
   // A generation that fails the ownership checks never changes GitHub.
@@ -556,6 +612,107 @@ esac
     for (const leaf of ['.runner', '.credentials', '.autoscale-inflight.json']) assert.equal(await exists(path.join(directory, leaf)), true, leaf);
   }
   assert.ok(!run.stdout.includes('private-test-value') && !run.stderr.includes('private-test-value'));
+});
+
+test('controller recovers slots whose registration GitHub deleted, without replaying credentials or re-registering in a tight loop', { timeout: 60000 }, async () => {
+  const root = await tempDir('runner-deleted-cli-');
+  const names = ['runner-1', 'runner-2', 'runner-3', 'runner-4', 'runner-5'];
+  const c = config({ lowLoad: 1000, highLoad: 2000, minFreeMemoryPercent: 1, minRunners: 2, maxRunners: 5, runnerUpdates: 'off', runners: names });
+  const idle = await blockedSlot(root, 'runner-1', NEW, { agentId: 11, log: 'deleted' });
+  const lostJob = await blockedSlot(root, 'runner-2', NEW, { agentId: 12, log: 'deletedJob', worker: true });
+  // GitHub still lists this one as running its job.
+  const busyAtGitHub = await blockedSlot(root, 'runner-3', NEW, { agentId: 13, log: 'deletedJob', worker: true });
+  const other = await blockedSlot(root, 'runner-4', NEW, { agentId: 14, log: 'other' });
+  // Registered moments ago: recycling it at once could loop.
+  const recent = await blockedSlot(root, 'runner-5', NEW, { agentId: 15, log: 'deleted' });
+  const earlier = new Date(Date.now() - 10 * 60 * 1000);
+  for (const directory of [idle, lostJob, busyAtGitHub, other]) await fs.utimes(path.join(directory, '.autoscale-inflight.json'), earlier, earlier);
+  const { run, ops } = await pollController(root, c, [idle, lostJob, busyAtGitHub, other, recent],
+    [{ id: 12, name: 'runner-2', status: 'offline', busy: false }, { id: 13, name: 'runner-3', status: 'offline', busy: true }]);
+  assert.ok(run.stderr.includes('2 slot(s) recovered after GitHub deleted their registration'), run.stderr);
+  assert.ok(run.stderr.includes('2 slot(s) whose registration GitHub deleted wait'), run.stderr);
+  // A registration already gone needs no removal; a leftover one goes only after its supervisor stopped.
+  assert.deepEqual(ops.filter(op => op.startsWith('delete ')), ['delete 12']);
+  assert.ok(ops.includes('stop runner-1') && ops.indexOf('stop runner-2') >= 0 && ops.indexOf('stop runner-2') < ops.indexOf('delete 12'));
+  assert.ok(!ops.some(op => ['stop runner-3', 'stop runner-4', 'stop runner-5'].includes(op)));
+  const phase = async directory => JSON.parse(await fs.readFile(path.join(directory, '.autoscale-state.json'), 'utf8')).phase;
+  for (const directory of [idle, lostJob]) {
+    for (const leaf of ['.runner', '.credentials', '.credentials_rsaparams', '.autoscale-inflight.json']) assert.equal(await exists(path.join(directory, leaf)), false, leaf);
+    assert.equal(await phase(directory), 'ready');
+  }
+  for (const directory of [busyAtGitHub, other, recent]) {
+    assert.equal(await phase(directory), 'blocked');
+    for (const leaf of ['.runner', '.credentials', '.autoscale-inflight.json']) assert.equal(await exists(path.join(directory, leaf)), true, leaf);
+  }
+  // A recovered slot asks for a fresh registration in the same poll.
+  assert.ok(ops.some(op => op.startsWith('register ')), run.stderr);
+  assert.ok(!run.stdout.includes('private-test-value') && !run.stderr.includes('private-test-value'));
+});
+
+test('a registration that turns busy after the first listing is never removed', { timeout: 60000 }, async () => {
+  const root = await tempDir('runner-late-busy-');
+  const c = config({ lowLoad: 1000, highLoad: 2000, minFreeMemoryPercent: 1, runnerUpdates: 'off', runners: ['runner-1', 'runner-2'], maxRunners: 2 });
+  const bootMs = Date.now() + 3600000;
+  const slots = [await blockedSlot(root, 'runner-1', NEW, { agentId: 11, log: 'job' }), await blockedSlot(root, 'runner-2', NEW, { agentId: 12, log: 'job' })];
+  for (const directory of slots) await predate(directory, bootMs);
+  const { run, ops } = await pollController(root, c, slots, [{ id: 11, name: 'runner-1', status: 'offline', busy: false },
+    { id: 12, name: 'runner-2', status: 'offline', busy: false }], { uptime: -3600, busyOnceStopped: 'runner-2' });
+  assert.deepEqual(ops.filter(op => op.startsWith('delete ')), ['delete 11'], run.stderr);
+  assert.ok(run.stderr.includes('1 slot(s) cut off by a host restart wait for GitHub'), run.stderr);
+  for (const leaf of ['.runner', '.credentials', '.autoscale-inflight.json']) assert.equal(await exists(path.join(slots[1], leaf)), true, leaf);
+});
+
+test('a slot on a version GitHub refuses never takes the start of a healthy spare', { timeout: 60000 }, async () => {
+  const root = await tempDir('runner-refused-start-');
+  const c = config({ lowLoad: 1000, highLoad: 2000, minFreeMemoryPercent: 1, runnerUpdates: 'off', runners: ['runner-1', 'runner-2'], minRunners: 1, maxRunners: 1 });
+  const refused = await blockedSlot(root, 'runner-1', OLD, { agentId: 11, log: 'deleted' });
+  const earlier = new Date(Date.now() - 10 * 60 * 1000);
+  await fs.utimes(path.join(refused, '.autoscale-inflight.json'), earlier, earlier);
+  const spare = await slot(root, 'runner-2', NEW);
+  await fs.writeFile(path.join(root, '.autoscale-runner-update.json'), JSON.stringify({ version: 1, deprecated: { version: OLD, seenAt: 1 } }), { mode: 0o600 });
+  const { run, ops } = await pollController(root, c, [refused, spare], []);
+  assert.ok(run.stderr.includes('1 slot(s) recovered after GitHub deleted their registration'), run.stderr);
+  assert.deepEqual(ops.filter(op => op.startsWith('register ')), ['register runner-2'], run.stderr);
+});
+
+test('slots whose runner updates fail neither take a healthy spare\'s start nor hold up the poll', { timeout: 60000 }, async () => {
+  const root = await tempDir('runner-failed-roll-');
+  const names = ['runner-1', 'runner-2', 'runner-3', 'runner-4', 'runner-5', 'runner-6', 'runner-7', 'runner-8'];
+  const c = config({ lowLoad: 1000, highLoad: 2000, minFreeMemoryPercent: 1, runners: names, minRunners: 1, maxRunners: 1 });
+  const { bytes, sha256 } = await archive(NEW);
+  const host = runnerPlatform();
+  const state = await checkForUpdate({ version: 1 }, c, { root, fetchImpl: mockGithub(release(NEW, sha256, sha256, {}, host), bytes).fetchImpl, p: host });
+  assert.equal(state.target?.version, NEW);
+  await fs.writeFile(path.join(root, '.autoscale-runner-update.json'), JSON.stringify({ ...state, deprecated: { version: OLD, seenAt: 1 } }), { mode: 0o600 });
+  const slots = [];
+  for (const [index, name] of names.entries()) slots.push(await slot(root, name, index < 6 ? OLD : NEW));
+  const { run, ops } = await pollController(root, c, slots, [], { failCopies: true });
+  // One start was planned, so exactly one spare takes it.
+  assert.deepEqual(ops.filter(op => /^(start|register) /.test(op)), ['register runner-7'], run.stderr);
+  // A full disk fails every update; the poll stops trying after two.
+  assert.equal(run.stderr.match(/Runner update failed/g)?.length, 2, run.stderr);
+});
+
+test('repeated update failures never keep a healthy slot from its update', () => {
+  // Every slot but the last always fails; polls outlast or undercut the retry wait.
+  for (const [failing, intervalMs] of [[10, 60000], [2, 300000], [15, 15000]]) {
+    const slots = Array.from({ length: failing + 1 }, (_, i) => ({ directory: `slot-${i}` }));
+    const attempts = rollAttempts();
+    const tried = new Set();
+    let now = 0;
+    for (let poll = 0; poll < Math.ceil(slots.length / 2); poll++, now += intervalMs) {
+      attempts.newPoll();
+      let failures = 0;
+      for (const slot of attempts.order(slots)) {
+        if (!attempts.allowed(slot, now)) continue;
+        tried.add(slot);
+        if (slot !== slots.at(-1)) { attempts.failed(slot, now); failures++; }
+      }
+      assert.ok(failures <= 2, `${failures} failures in one poll`);
+    }
+    // Two failures a poll, and nobody is retried before everybody was tried.
+    assert.equal(tried.size, slots.length, `${failing} failing slots, ${intervalMs} ms polls`);
+  }
 });
 
 test('a target whose image disappeared is rebuilt even when the release answers 304', async () => {

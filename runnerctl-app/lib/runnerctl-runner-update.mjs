@@ -22,7 +22,7 @@ export const UPDATE_STATE_FILE = '.autoscale-runner-update.json';
 // Slot-local files of a roll in progress. They match .autoscale*, which Git,
 // the security audit, and the package builder already treat as private state.
 export const SLOT_UPDATE_JOURNAL = '.autoscale-update.json';
-// Written once a deprecation-blocked slot is proven and stopped, before its dead
+// Written once a recoverable blocked slot is proven and stopped, before its dead
 // generation is cleared; a crash mid-clear is finished from it, not re-proven.
 export const SLOT_RECOVERY_JOURNAL = '.autoscale-recovery.json';
 const SLOT_UPDATE_NEW = '.autoscale-update-new';
@@ -36,6 +36,8 @@ const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
 const MAX_DIAG_BYTES = 16 * 1024 * 1024;
 const VERSION = /^\d+\.\d+\.\d+$/;
 const DEPRECATED = /An error occurred: Runner version v(\d+\.\d+\.\d+) is deprecated and cannot receive messages\./;
+// The listener's own line, so a job named after it never matches.
+const REGISTRATION_DELETED = /^\[[^\]\n]*\bTerminal\] WRITE ERROR: Failed to create a session\. The runner registration has been deleted from the server\b/m;
 // Any sign that the listener was offered or ran a job in this generation.
 const JOB_EVIDENCE = /Running job:|Acknowledging runner request|JobDispatcher\] Job request|Received job status event/;
 // Archive entries the kit owns in a slot; copy_overlay writes them, so a roll
@@ -569,6 +571,24 @@ export async function rollSlot(directory, { image, version, overlayDir }, { run 
 }
 
 /**
+ * Bounds failing slot updates. What fails one, such as a full disk, usually
+ * fails them all, and the controller waits for each: a poll stops after a few,
+ * and a slot that failed waits. The order puts slots that never failed first,
+ * then the longest ago, so failing slots never keep others from their turn.
+ */
+export function rollAttempts({ failuresPerPoll = 2, retryMs = 5 * 60 * 1000 } = {}) {
+  const failedAt = new Map();
+  let failures = 0;
+  const last = slot => failedAt.get(slot.directory) ?? -Infinity;
+  return {
+    newPoll() { failures = 0; },
+    failed(slot, now) { failures++; failedAt.set(slot.directory, now); },
+    allowed: (slot, now) => failures < failuresPerPoll && now - last(slot) >= retryMs,
+    order: slots => [...slots].sort((a, b) => last(a) === last(b) ? 0 : last(a) - last(b)),
+  };
+}
+
+/**
  * Put back the files a roll replaced. Journaled first, so an interrupted
  * rollback resumes as a rollback; idempotent: an entry whose old copy is
  * already back is left alone, and entries the update added are removed. With
@@ -608,15 +628,21 @@ export const hostBootMs = () => Date.now() - os.uptime() * 1000;
  * Why a blocked slot is blocked, from its own files only. Returns
  * { cause: 'deprecated-runner', version, agentId } when the evidence proves the
  * generation's listener was refused for a deprecated runner version before it
- * was offered any job, { cause: 'host-reboot', agentId } when it proves the
+ * was offered any job, { cause: 'registration-deleted', agentId, handedOffAt }
+ * when it proves the listener stopped because GitHub had deleted its
+ * registration, { cause: 'host-reboot', agentId } when it proves the
  * generation was cut off by a host restart, and otherwise { cause: 'unknown' }.
  * Credentials are never read beyond the registration id, and nothing read here
  * is logged.
  *
- * Proof for both: the slot is parked blocked with its consumed handoff and
+ * Proof for all: the slot is parked blocked with its consumed handoff and
  * nothing newer (no request, reservation, or roll in progress).
  * Deprecation: exactly one listener log and no job worker log started after
  * the handoff; that log reports the deprecation and shows no job message.
+ * Registration deleted: exactly one listener log started after the handoff, and
+ * it reports GitHub's refusal. GitHub deletes a runner that stops answering, as
+ * when the host runs out of memory, and an administrator can delete one. A job it was running is already lost: the
+ * worker parks the slot only after the listener has exited.
  * Reboot: the handoff predates this boot and no listener or job worker log
  * started since, so nothing of the generation outlived the restart. A job it
  * was running died with the host; its one-use credentials are dead either way.
@@ -652,6 +678,9 @@ export async function diagnoseBlockedSlot(directory, { bootMs = hostBootMs() } =
     // A refusal for a deprecated version keeps its own (manual or update-gated)
     // path, so a restart never spends a registration on a refused binary.
     if (texts.some(text => DEPRECATED.test(text))) return unknown;
+    if (runners.length === 1 && REGISTRATION_DELETED.test(texts[0])) {
+      return { cause: 'registration-deleted', agentId: metadata.agentId, handedOffAt: inflightStat.mtimeMs };
+    }
     // The rename that consumes a handoff keeps the request's mtime but sets its
     // ctime, so both must predate the boot.
     const cutoff = bootMs - REBOOT_MARGIN_MS;
@@ -663,7 +692,7 @@ export async function diagnoseBlockedSlot(directory, { bootMs = hostBootMs() } =
 }
 
 /**
- * Clear a proven deprecation- or reboot-blocked generation. The caller has removed its
+ * Clear a proven recoverable blocked generation. The caller has removed its
  * registration, stopped the slot's supervisor, and holds the worker lock. The
  * journal goes first and names the generation (its registration id) and its
  * handoff (a SHA-256 of the in-flight file, never its content), so an

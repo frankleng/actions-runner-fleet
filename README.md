@@ -1030,7 +1030,9 @@ fresh installs; the background controller keeps autoscale slots current:
   security audit, and the package builder like other `.autoscale*` state).
 - **Slot roll.** A slot takes the new files only between generations: no
   handoff, credentials, listener, or job. Idle slots update a few per poll, and
-  any outdated slot updates right before its next registration. Only the
+  any outdated slot updates right before its next registration. A poll stops
+  updating after two updates fail before their commit point (the journal, below),
+  a slot whose update failed waits five minutes and goes after the others, and a slot that is skipped leaves its start to the next one. Only the
   archive's entries move (`bin/`, `externals/`, `config.sh`, `run.sh`,
   `run-helper.*`, `safe_sleep.sh`); the kit's overlay is laid onto the new
   `bin/` first, and the staged copy itself passes the image checks before
@@ -1078,13 +1080,35 @@ that generation; a newer handoff, generation, credentials, roll or running
 phase leaves everything in place for manual recovery. Then it updates the
 slot's files and lets it take a fresh JIT registration. Credentials are never replayed. Every other blocked slot,
 including one whose listener had started a job when it was refused, stays
-blocked for the manual steps under [Troubleshooting](#troubleshooting).
+blocked for the manual steps under [Troubleshooting](#troubleshooting), unless
+a deleted registration (below) or a [host restart](#troubleshooting) explains it.
 
 ```bash
 cat .autoscale-runner-update.json   # target, refusal, or error; never a token
 ./runnerctl health --dry-run        # slot-blocked details name deprecated slots
 journalctl --user -u 'runnerctl-autoscale-*' -n 50 --no-pager | grep -i runner
 ```
+
+#### Recovering from a deleted registration
+
+GitHub deletes the registration of a runner that stops answering, as when the
+host runs out of memory; an administrator can delete one too. The listener then exits with `Failed to create a
+session. The runner registration has been deleted from the server` and its slot
+parks as blocked. The controller recovers it by itself when the slot is blocked
+with its consumed handoff and nothing newer, and the one listener log started
+since that handoff holds this refusal. It does not matter whether a job was
+running: GitHub has already given that job up, and the slot parks only after
+the listener has exited. Re-run the lost job from GitHub if you still need it.
+
+The recovery is the one described above, without waiting for a runner update:
+a registration GitHub still lists online or busy keeps the slot blocked, a
+leftover one that is offline and idle is removed, and credentials are never
+replayed. A slot is recycled only once its registration is 5 minutes old, so
+repeated deletions cannot turn into a tight registration loop. If it keeps
+happening, look for out-of-memory kills first (`journalctl --user | grep -i
+oom` on Linux) and for someone or something removing runners at GitHub. If
+memory is short, lower `maxRunners` or the
+[memory limits](#linux-runner-memory-limits).
 
 ## Health alerts
 

@@ -457,8 +457,8 @@ export function plan(c, { runners, queued, queuedAt = [], priorityQueued = new S
   }
   // Ephemeral listeners are consumed per job; delaying growth only leaves queued jobs waiting.
   const target = desired;
-  const start = runners.filter(r => !r.unavailable && !local.get(r.name).unavailable && !local.get(r.name).active && local.get(r.name).phase === 'ready' && !r.registered)
-    .slice(0, Math.max(0, target - active.length));
+  const eligible = runners.filter(r => !r.unavailable && !local.get(r.name).unavailable && !local.get(r.name).active && local.get(r.name).phase === 'ready' && !r.registered);
+  const start = eligible.slice(0, Math.max(0, target - active.length));
   // The budget is shared by the runners expected to work this interval: busy
   // ones plus those about to take queued jobs. Idle warm listeners use no CPU,
   // and counting them shrank every job's quota (a 16-slot pool under pressure
@@ -477,7 +477,7 @@ export function plan(c, { runners, queued, queuedAt = [], priorityQueued = new S
   const { quota } = cpuPolicy(c, sharing, host, state);
   const quotas = slotQuotas(c, local, host, state, now, quota);
   return { queued, waiting, priorityQueued: priorityQueued.size, quotas, active: active.length, busy, desired, pressure: !!state.pressure, quota,
-    start: start.map(r => r.name), retiring: Math.max(0, active.length - desired) };
+    start: start.map(r => r.name), spares: eligible.slice(start.length).map(r => r.name), retiring: Math.max(0, active.length - desired) };
 }
 
 export function effectiveQuota(status, savedQuota) {

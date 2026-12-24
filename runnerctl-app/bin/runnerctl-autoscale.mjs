@@ -11,7 +11,7 @@ import { AutoscaleError, validateConfig, githubClient, snapshot, hostSample, pla
 
 import { acquireControllerLock, configureController, boundControllerLog } from '../lib/runnerctl-autoscale-service.mjs';
 import { filePrivate, restrictToOwner, scriptCommand, WINDOWS_SERVICE_ENV_KEYS } from '../lib/runnerctl-platform.mjs';
-import { checkDue, checkForUpdate, readUpdateState, writeUpdateState, readyTarget, rollSlot, diagnoseBlockedSlot, orphanDecision, pruneImages, checkRecoverable,
+import { checkDue, checkForUpdate, readUpdateState, writeUpdateState, readyTarget, rollSlot, diagnoseBlockedSlot, orphanDecision, pruneImages, checkRecoverable, rollAttempts,
   bootstrapVersion, runnerPlatform, rollSupported, compareVersions, runnerFilesVersion, clearRecoveredGeneration, finishRecovery,
   SLOT_UPDATE_JOURNAL, SLOT_RECOVERY_JOURNAL } from '../lib/runnerctl-runner-update.mjs';
 import { acquireLock } from '../../overlay/autoscale-lock.mjs';
@@ -143,12 +143,15 @@ async function localRunners(c) {
       continue;
     }
     if (phase === 'blocked') {
-      // Only a listener GitHub refused for a deprecated runner, or a generation a
-      // host restart cut off, proven from the slot's own diagnostics, is a
-      // candidate for automatic recovery.
+      // Only a listener GitHub refused for a deprecated runner or a deleted
+      // registration, or a generation a host restart cut off, proven from the
+      // slot's own diagnostics, is a candidate for automatic recovery.
       const diagnosis = await diagnoseBlockedSlot(directory);
-      if (diagnosis.cause === 'host-reboot') {
-        result.set(name, { directory, running: status === 'running', quota, active: true, phase, unavailable: true, runnerVersion, rebooted: diagnosis });
+      if (CUT_OFF[diagnosis.cause]) {
+        // Its listener has exited, so a slot waiting for recovery frees capacity
+        // for a spare once GitHub lists no registration for it.
+        result.set(name, { directory, running: status === 'running', quota, active: true, phase, unavailable: true, runnerVersion, cutOff: diagnosis,
+          parked: diagnosis.cause === 'registration-deleted' });
         continue;
       }
       if (diagnosis.cause !== 'deprecated-runner') {
@@ -240,6 +243,8 @@ async function resolveReservations(c, api, local) {
 const updatePlatform = rollSupported() ? runnerPlatform() : null;
 const overlayDir = path.join(root, 'overlay');
 const ROLLS_PER_POLL = 4;
+const rolls = rollAttempts();
+const canRoll = slot => rolls.allowed(slot, Date.now());
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 let updateState = { version: 1 };
 let updateTask = null;
@@ -276,27 +281,47 @@ async function rollToTarget(slot, target) {
   catch (error) {
     // Past the journal the slot is neither version; keep it out of service.
     if (await fs.access(path.join(slot.directory, SLOT_UPDATE_JOURNAL)).then(() => true, () => false)) Object.assign(slot, { unavailable: true, updatePending: true });
+    else rolls.failed(slot, Date.now());
     throw error;
   }
 }
-// A deprecation-blocked slot ran no job, and a reboot-blocked slot's job died
-// with the host; either way its one-use credentials are dead. It never replays
-// them: its orphan registration is removed once GitHub lists it offline and
-// idle, its parked supervisor stopped, and the consumed generation cleared so
-// the slot can take a fresh JIT registration once its runner files are current.
+// Generations that ended without needing a runner update, and how to report them.
+const CUT_OFF = {
+  'host-reboot': { recovered: 'recovered after a host restart', slots: 'cut off by a host restart',
+    wait: 'wait for GitHub to list their registration offline and idle' },
+  'registration-deleted': { recovered: 'recovered after GitHub deleted their registration', slots: 'whose registration GitHub deleted',
+    wait: 'wait until it is 5 minutes old and GitHub no longer lists it online or busy' },
+};
+// Should GitHub keep deleting registrations, each slot spends at most one per interval.
+const REREGISTER_INTERVAL_MS = 5 * 60 * 1000;
+// A deprecation-blocked slot ran no job, a reboot-blocked slot's job died with
+// the host, and GitHub had already dropped the runner of a slot whose
+// registration it deleted; in each case its one-use credentials are dead. It
+// never replays them: its orphan registration is removed once GitHub lists it
+// offline and idle, its parked supervisor stopped, and the consumed generation
+// cleared so the slot can take a fresh JIT registration once its runner files
+// are current.
 async function recoverBlocked(c, api, name, slot, remote) {
-  const evidence = slot.deprecated ?? slot.rebooted;
+  const evidence = slot.deprecated ?? slot.cutOff;
+  if (evidence.handedOffAt !== undefined && Date.now() - evidence.handedOffAt < REREGISTER_INTERVAL_MS) return false;
   const decision = orphanDecision(name, evidence.agentId, remote);
   if (decision.action === 'keep') return false;
   // Every local check passes before GitHub is changed: no worker, same evidence.
-  await withStoppedWorker(slot, async () => {
+  const cleared = await withStoppedWorker(slot, async () => {
     const again = await diagnoseBlockedSlot(slot.directory);
     if (again.cause !== evidence.cause || again.agentId !== evidence.agentId) throw new AutoscaleError('Slot evidence changed');
     await checkRecoverable(slot.directory, again.agentId);
-    if (decision.action === 'delete') await api.remove(c, decision.id);
+    if (decision.action === 'delete') {
+      // Recovering earlier slots takes time, so ask GitHub again right before removing.
+      const now = orphanDecision(name, again.agentId, await api(runnerListEndpoint(c), 'runners'));
+      if (now.action === 'keep') return false;
+      if (now.action === 'delete') await api.remove(c, now.id);
+    }
     await clearRecoveredGeneration(slot.directory, again.agentId);
+    return true;
   });
-  Object.assign(slot, { active: false, phase: 'ready', unavailable: false, running: false, id: undefined, deprecated: undefined, rebooted: undefined });
+  if (!cleared) return false;
+  Object.assign(slot, { active: false, phase: 'ready', unavailable: false, running: false, id: undefined, deprecated: undefined, cutOff: undefined, parked: undefined });
   return true;
 }
 // Stop the slot's supervisor and hold its lock: the worker holds it while it
@@ -309,9 +334,10 @@ async function withStoppedWorker(slot, fn) {
   try { return await fn(); } finally { await release(); }
 }
 // Generation-boundary work before the poll's registrations: finish interrupted
-// rolls, recover deprecation-blocked slots, and update idle outdated slots.
+// rolls, recover provably dead blocked slots, and update idle outdated slots.
 async function maintainRunnerFiles(c, api, local, target) {
   let budget = ROLLS_PER_POLL;
+  rolls.newPoll();
   let interrupted = 0;
   for (const slot of local.values()) {
     if (!slot.recoveryPending || quitting) continue;
@@ -321,21 +347,24 @@ async function maintainRunnerFiles(c, api, local, target) {
       console.error('Finished an interrupted blocked-slot recovery without replaying credentials');
     } catch { console.error('An interrupted blocked-slot recovery could not be finished; inspect .autoscale-recovery.json'); }
   }
-  // Reboot-blocked slots need no runner update, only their dead generation cleared.
-  const rebooted = [...local.entries()].filter(([, s]) => s.rebooted);
-  if (rebooted.length && !quitting) {
+  // These slots need no runner update, only their dead generation cleared.
+  const cutOff = [...local.entries()].filter(([, s]) => s.cutOff);
+  if (cutOff.length && !quitting) {
     const remote = await api(runnerListEndpoint(c), 'runners');
-    let recovered = 0;
-    let waiting = 0;
-    let failed = 0;
-    for (const [name, slot] of rebooted) {
-      if (quitting) break;
-      try { if (await recoverBlocked(c, api, name, slot, remote)) recovered++; else waiting++; }
-      catch { failed++; }
+    for (const [cause, text] of Object.entries(CUT_OFF)) {
+      let recovered = 0;
+      let waiting = 0;
+      let failed = 0;
+      for (const [name, slot] of cutOff) {
+        if (quitting) break;
+        if (slot.cutOff?.cause !== cause) continue;
+        try { if (await recoverBlocked(c, api, name, slot, remote)) recovered++; else waiting++; }
+        catch { failed++; }
+      }
+      if (recovered) console.error(`${recovered} slot(s) ${text.recovered} without replaying credentials`);
+      if (waiting) console.error(`${waiting} slot(s) ${text.slots} ${text.wait}`);
+      if (failed) console.error(`${failed} slot(s) ${text.slots} could not be recovered; inspect their lifecycle files`);
     }
-    if (recovered) console.error(`${recovered} slot(s) recovered after a host restart without replaying credentials`);
-    if (waiting) console.error(`${waiting} slot(s) cut off by a host restart wait for GitHub to list their registration offline and idle`);
-    if (failed) console.error(`${failed} slot(s) cut off by a host restart could not be recovered; inspect their lifecycle files`);
   }
   for (const slot of local.values()) {
     if (!slot.updatePending || quitting) continue;
@@ -353,15 +382,16 @@ async function maintainRunnerFiles(c, api, local, target) {
         try { if (await recoverBlocked(c, api, name, slot, remote)) recovered++; }
         catch { continue; }
         budget--;
+        if (!canRoll(slot)) continue;
         try { await rollToTarget(slot, target); } catch { console.error('Runner update failed for a recovered slot; it updates before its next registration'); }
       }
       if (recovered) console.error(`${recovered} slot(s) recovered from a deprecated runner version without replaying credentials`);
     }
   }
   if (c.runnerUpdates === 'off' || !target) return;
-  for (const slot of local.values()) {
+  for (const slot of rolls.order(local.values())) {
     if (quitting || budget <= 0) break;
-    if (slot.unavailable || slot.active || slot.phase !== 'ready' || slot.reservation || !outdated(slot, target)) continue;
+    if (slot.unavailable || slot.active || slot.phase !== 'ready' || slot.reservation || !outdated(slot, target) || !canRoll(slot)) continue;
     budget--;
     try { await rollToTarget(slot, target); }
     catch { console.error('Runner update failed for an idle slot; it retries before its next registration'); }
@@ -559,17 +589,21 @@ try {
         if (apply && !quitting) {
           // Set quotas before bringing more workers online, including stopped pool members.
           await applyQuotas(local, p.quotas);
-          for (const name of p.start) {
-            if (quitting) break;
+          // A slot skipped before its start leaves that start to the next spare.
+          let attempts = 0;
+          for (const name of [...p.start, ...p.spares]) {
+            if (quitting || attempts >= p.start.length) break;
             const slot = local.get(name);
             if (slot.unavailable) continue;
             // Runner files change only here, between generations, before the next registration.
             if (outdated(slot, target)) {
+              if (!canRoll(slot)) continue;
               try { await rollToTarget(slot, target); }
               catch { console.error('Runner update failed before a registration; slot skipped this poll'); continue; }
             }
             // A version GitHub refuses would only burn a one-use registration.
             if (versionDeprecated(slot.runnerVersion)) continue;
+            attempts++;
             try {
             // Start only the parked supervisor, never a reused listener identity.
             if (!slot.running) await command('./svc.sh', ['start'], slot.directory);
