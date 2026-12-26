@@ -26,6 +26,7 @@ export function validateConfig(raw, hardware) {
   const bounds = hardwareRunnerBounds(hardware);
   const defaults = { minRunners: bounds.minRunners, maxRunners: bounds.maxRunners, intervalSeconds: 60,
     cooldownSeconds: 120, lowLoad: 0.6, highLoad: 1,
+    linuxIdleCpuBoostPercent: 0,
     dockerMemoryGiB: 20, minFreeMemoryPercent: 10, cpuBudgetPercent: 80, pressureCpuBudgetPercent: 30,
     minCpuQuotaPercent: hardwareMinCpuQuota(hardware?.cpus), maxCpuQuotaPercent: 800, pressureQueueGraceSeconds: 60 };
   const allowed = new Set([...Object.keys(defaults), 'scope', 'target', 'repositories', 'runners', 'labels', 'runnerGroupId', 'baselineRunners',
@@ -66,12 +67,14 @@ export function validateConfig(raw, hardware) {
   if (c.repositories.some(r => c.scope === 'repository' ? r.toLowerCase() !== c.target.toLowerCase() :
     r.split('/')[0].toLowerCase() !== c.target.toLowerCase())) fail();
   for (const key of Object.keys(defaults)) {
+    if (key === 'linuxIdleCpuBoostPercent' && c[key] === 0) continue;
     if (!Number.isFinite(c[key]) || c[key] <= 0 || (!['lowLoad', 'highLoad'].includes(key) && !Number.isSafeInteger(c[key]))) fail();
   }
   if (c.dockerMemoryGiB > 1048576 || c.minRunners > c.maxRunners || c.maxRunners > c.runners.length + c.baselineRunners.length || c.baselineRunners.length > c.minRunners || c.intervalSeconds < 15 ||
       c.lowLoad >= c.highLoad ||
       c.minCpuQuotaPercent > c.maxCpuQuotaPercent || c.pressureCpuBudgetPercent > c.cpuBudgetPercent ||
       [c.minFreeMemoryPercent, c.cpuBudgetPercent, c.pressureCpuBudgetPercent].some(v => v > 100)) fail();
+  if (c.linuxIdleCpuBoostPercent > 20 || c.cpuBudgetPercent + c.linuxIdleCpuBoostPercent > 100) fail();
   // The automatic floor may otherwise grant more than the entire host to
   // background work. Operator-specified minimums remain hard bounds.
   Object.defineProperty(c, 'backgroundFloor', {
@@ -359,7 +362,34 @@ export async function snapshot(c, api, local) {
   return { runners, queued: queuedAt.length, queuedAt, online, priorityQueued, priorityRunners };
 }
 
-export function hostSample() {
+// Measure actual idle time over a polling interval. A high Linux load average
+// can coexist with idle cores when workers are throttled by their CPU quotas.
+// A controller restricted to fewer CPUs cannot use a machine-wide idle figure.
+export function linuxCpuUsage(c, state, cpus, now = performance.now(), read = () => readFileSync('/proc/stat', 'utf8')) {
+  const interval = c.intervalSeconds * 1000;
+  const previous = state.cpuSample?.interval === interval ? state.cpuSample : undefined;
+  if (!c.linuxIdleCpuBoostPercent) { delete state.cpuSample; return; }
+  // The post-GitHub planning step normally reuses the pre-poll measurement.
+  if (previous?.cpus === cpus && now >= previous.at && now - previous.at < interval) return previous.usage;
+  delete state.cpuSample;
+  let stat;
+  try { stat = read(); } catch { return; }
+  if (stat.match(/^cpu\d+\s/gm)?.length !== cpus) return;
+  // user, nice, system, idle, iowait, irq, softirq, steal. The remaining
+  // guest counters are already included in user and nice.
+  const ticks = /^cpu\s+([^\n]+)/.exec(stat)?.[1].trim().split(/\s+/).slice(0, 8).map(Number);
+  if (ticks?.length !== 8 || ticks.some(n => !Number.isSafeInteger(n) || n < 0)) return;
+  const current = { cpus, at: now, interval, ticks };
+  state.cpuSample = current;
+  if (previous?.cpus !== cpus || now < previous.at || now - previous.at > 2 * interval) return;
+  const delta = ticks.map((n, i) => n - previous.ticks[i]);
+  const total = delta.reduce((sum, n) => sum + n, 0);
+  if (!total || delta.some(n => n < 0)) return;
+  current.usage = { idle: 100 * delta[3] / total, ioWait: 100 * delta[4] / total };
+  return current.usage;
+}
+
+export function hostSample(c, state = {}) {
   const cpus = os.availableParallelism();
   // Windows reports available physical memory directly and has no load average.
   if (process.platform === 'win32') return { cpus, load: windowsLoadPerCpu(), freeMemoryPercent: os.freemem() / os.totalmem() * 100 };
@@ -374,7 +404,9 @@ export function hostSample() {
     }
   } catch { /* Fail conservatively if available-memory telemetry is unavailable. */ }
   if (!Number.isFinite(freeMemoryPercent)) freeMemoryPercent = 0;
-  return { cpus, load: os.loadavg()[0] / cpus, freeMemoryPercent };
+  const host = { cpus, load: os.loadavg()[0] / cpus, freeMemoryPercent };
+  if (process.platform === 'linux' && c) host.cpuUsage = linuxCpuUsage(c, state, cpus);
+  return host;
 }
 
 export function cpuPolicy(c, count, host, state) {
@@ -383,7 +415,15 @@ export function cpuPolicy(c, count, host, state) {
   const free = host.load <= c.lowLoad && host.freeMemoryPercent >= c.minFreeMemoryPercent;
   if (pressure) state.pressure = true;
   else if (free) state.pressure = false;
-  const budget = state.pressure ? c.pressureCpuBudgetPercent : c.cpuBudgetPercent;
+  // Lend one fixed increment only when there is room for it plus a reserve.
+  // Leave a full increment between the entry and exit thresholds so using
+  // the extra CPU does not immediately take it away on the next poll.
+  const extra = c.linuxIdleCpuBoostPercent || 0;
+  const idleRequired = 20 + (state.cpuBoostPercent === extra ? extra : 2 * extra);
+  const boost = extra && host.cpuUsage?.idle >= idleRequired && host.cpuUsage.ioWait < 5 &&
+    host.freeMemoryPercent >= Math.max(20, 2 * c.minFreeMemoryPercent) ? extra : 0;
+  state.cpuBoostPercent = boost;
+  const budget = (state.pressure ? c.pressureCpuBudgetPercent : c.cpuBudgetPercent) + boost;
   const quota = Math.max(1, Math.min(c.maxCpuQuotaPercent, host.cpus * 100,
     Math.max(c.minCpuQuotaPercent, Math.floor(host.cpus * budget / Math.max(1, count)))));
   return { pressure: !!state.pressure, free, quota };

@@ -557,7 +557,7 @@ try {
         }
         let unavailable = [...local.values()].filter(r => r.unavailable).length;
         if (unavailable) console.error(`${unavailable} slot(s) unavailable; healthy slots remain managed`);
-        const host = hostSample();
+        const host = hostSample(c, state);
         const active = [...local.values()].filter(r => r.active).length;
         const policy = cpuPolicy(c, localSharing(c, state, active, Date.now()), host, state);
         const quotas = slotQuotas(c, local, host, state, Date.now(), policy.quota);
@@ -582,7 +582,7 @@ try {
         const remoteUnavailable = data.runners.filter(r => r.unavailable && !local.get(r.name).unavailable).length;
         if (remoteUnavailable) console.error(`${remoteUnavailable} remote slot identity check(s) failed; affected slots will not receive registrations`);
         // The GitHub poll may take long enough for running jobs to consume the reserve.
-        const currentHost = hostSample();
+        const currentHost = hostSample(c, state);
         const p = plan(c, data, local, currentHost, state, Date.now());
         let started = 0;
 
@@ -631,6 +631,9 @@ try {
           busy: p.busy, desired: p.desired, pressure: p.pressure, cpuQuotaPercent: p.quota,
           productionQueued: p.priorityQueued, productionBusy: p.quotas.priority,
           productionCpuQuotaPercent: p.quotas.production, backgroundCpuQuotaPercent: p.quotas.regular,
+          ...(c.linuxIdleCpuBoostPercent ? { cpuBoostPercent: state.cpuBoostPercent,
+            idleCpuPercent: currentHost.cpuUsage ? Math.round(currentHost.cpuUsage.idle * 100) / 100 : null,
+            ioWaitPercent: currentHost.cpuUsage ? Math.round(currentHost.cpuUsage.ioWait * 100) / 100 : null } : {}),
           freeMemoryPercent: Math.round(currentHost.freeMemoryPercent * 100) / 100,
           loadPerCpu: Math.round(currentHost.load * 100) / 100, plannedStarts: p.start.length,
           retiring: p.retiring, started, ...(Number.isFinite(api.rate.remaining) ? { rateRemaining: api.rate.remaining } : {}),
