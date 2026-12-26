@@ -43,6 +43,7 @@
 !overlay/runner-job-temp.sh
 !overlay/runsvc.ps1
 !overlay/runsvc.sh
+!overlay/save-cpu-quota.mjs
 !overlay/svc-systemd-user.sh
 !overlay/svc.ps1
 !overlay/svc.sh
@@ -78,6 +79,7 @@
 !runnerctl-app/tests/runnerctl-autoscale-worker.test.mjs
 !runnerctl-app/tests/runnerctl-autoscale.test.mjs
 !runnerctl-app/tests/runnerctl-core.test.mjs
+!runnerctl-app/tests/runnerctl-cpu-quota.test.mjs
 !runnerctl-app/tests/runnerctl-docker-memory.test.mjs
 !runnerctl-app/tests/runnerctl-health.test.mjs
 !runnerctl-app/tests/runnerctl-metrics.test.mjs
