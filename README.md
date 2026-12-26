@@ -855,6 +855,7 @@ hosts can claim queued jobs first.
 | `minFreeMemoryPercent` | 10 | Block growth and reduce CPU budget below this available-memory level |
 | `cpuBudgetPercent` | 80 | Normal pool CPU budget as a percentage of host CPU capacity |
 | `pressureCpuBudgetPercent` | 30 | Pool CPU budget under host pressure |
+| `linuxIdleCpuBoostPercent` | 0 | Optional extra percentage points of host CPU for this pool when Linux reports sustained idle time. Whole number from 0 to 20. The normal budget plus this increment cannot exceed 100. |
 | `pressureQueueGraceSeconds` | 60 | Under CPU pressure, how long an ordinary queued job waits before it gets a runner anyway |
 | `productionBranches` | `["master", "release/candidate-*"]` | Branches whose pushes and manual runs receive priority in monitored repositories. A final `*` matches a prefix. Use `[]` to disable. |
 | `minCpuQuotaPercent` / `maxCpuQuotaPercent` | `auto` / 800 | Per-runner quota bounds; 100% means one logical CPU. The automatic floor is an eighth of the host, between 100% and 400%, and never above the ceiling |
@@ -900,6 +901,25 @@ A minimum per-runner quota can make the total exceed the pool budget; these
 are policy targets, not an aggregate cgroup limit. On a 16-CPU host with 16
 busy runners, the budget alone would allow each 80% of one CPU normally and 30%
 under pressure; the automatic floor raises both to 200%.
+
+**Using idle CPUs on a shared Linux host.** A high load average can coexist
+with idle CPUs when several jobs hit their cgroup quotas. If you see both in
+the same intervals, try `"linuxIdleCpuBoostPercent": 20` in one pool's private
+configuration. On a 32-CPU machine with four busy runners and budgets of 40%
+normally and 30% under pressure, this raises each ceiling from 3.2 to 4.8
+CPUs normally and from 2.4 to 4 under pressure. The runner count, queue grace
+period, release priority and per-runner quota bounds stay in force.
+
+The controller measures idle and I/O wait time from consecutive `/proc/stat`
+samples. A boost of N points starts at 20 + 2N percent idle and ends below
+20 + N percent idle. For 20 points those thresholds are 60% and 40%. It also
+ends at 5% I/O wait or when available memory falls below the larger of 20% and
+twice `minFreeMemoryPercent`. The first sample, missing or stale counters and
+a controller with fewer CPUs than the host all use the original budgets.
+Check `idleCpuPercent`, `ioWaitPercent` and `cpuBoostPercent` over several polls
+with `./runnerctl autoscale --dry-run --watch`. Set the increment to 0 to
+disable it. Each pool measures the same host independently, so enabling
+several pools can spend the same idle capacity before the next poll.
 
 Retirement happens at job completion, not on a timer. A runner already
 listening for its first job remains available until it gets and finishes that

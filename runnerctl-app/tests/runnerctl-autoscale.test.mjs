@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateConfig, githubClient, snapshot, plan, decodeJit, effectiveQuota, hardwareRunnerBounds, hardwareMinCpuQuota, reservationDecision, RESERVATION_GRACE_MS, nextGithubPollAt, localSharing, slotQuotas,
+import { validateConfig, githubClient, snapshot, plan, decodeJit, effectiveQuota, hardwareRunnerBounds, hardwareMinCpuQuota, reservationDecision, RESERVATION_GRACE_MS, nextGithubPollAt, localSharing, slotQuotas, linuxCpuUsage,
   githubFailure, trackHealth, healthWriteDue, HEALTH_WRITE_INTERVAL_MS } from '../lib/runnerctl-autoscale.mjs';
 import { restrictToOwner } from '../lib/runnerctl-platform.mjs';
 
@@ -35,6 +35,65 @@ test('heavy host reduces quotas without adding runners; hysteresis avoids flappi
   p = plan(f.c, f.data, f.local, { ...f.host, load: 0.8 }, state, 60000);
   assert.equal(p.quota, 30);
   assert.equal(plan(f.c, f.data, f.local, f.host, state, 120000).quota, 80);
+});
+test('Linux idle CPU comes from a full, recent interval on the CPUs available to the controller', () => {
+  const c = config({ linuxIdleCpuBoostPercent: 20, intervalSeconds: 20 });
+  const state = {};
+  const stat = (user, idle, io) => () => `cpu  ${user} 0 0 ${idle} ${io} 0 0 0 ${user} 0\ncpu0 0\ncpu1 0\n`;
+  assert.equal(linuxCpuUsage(c, state, 2, 0, stat(20, 80, 0)), undefined);
+  const usage = linuxCpuUsage(c, state, 2, 20000, stat(48, 150, 2));
+  assert.deepEqual(usage, { idle: 70, ioWait: 2 });
+  // A second sample after the GitHub reads must not replace the full interval
+  // with a few milliseconds of apparently idle time.
+  assert.deepEqual(linuxCpuUsage(c, state, 2, 20100, stat(48, 160, 2)), usage);
+  assert.equal(linuxCpuUsage(c, state, 2, 70000, stat(55, 300, 2)), undefined);
+  assert.equal(linuxCpuUsage(c, state, 2, 90000, stat(1, 400, 2)), undefined);
+  assert.equal(linuxCpuUsage(c, state, 2, 110000, stat(1, 400, 2)), undefined);
+  assert.equal(linuxCpuUsage(c, state, 1, 130000, stat(2, 600, 2)), undefined);
+  assert.equal(linuxCpuUsage(c, state, 2, 150000, () => 'cpu 1 2\ncpu0 0\ncpu1 0\n'), undefined);
+  assert.equal(linuxCpuUsage(c, state, 2, 170000, () => { throw new Error('unavailable'); }), undefined);
+  assert.equal(linuxCpuUsage(c, state, 2, 190000, stat(20, 80, 0)), undefined);
+  assert.equal(linuxCpuUsage(c, state, 2, 210000, stat(45, 155, 0)).idle, 75);
+  assert.equal(linuxCpuUsage({ ...c, intervalSeconds: 60 }, state, 2, 230000, stat(65, 235, 0)), undefined);
+});
+test('idle CPU increases only the opted-in budget and falls back on CPU, IO or memory contention', () => {
+  const f = fixture(4, 4, 5);
+  const raw = { minRunners: 2, maxRunners: 4, cpuBudgetPercent: 40, pressureCpuBudgetPercent: 30, minCpuQuotaPercent: 200 };
+  const c = config({ ...raw, linuxIdleCpuBoostPercent: 20 });
+  const state = {};
+  const run = (idle, ioWait = 0, freeMemoryPercent = 60, policy = c) => plan(policy, f.data, f.local,
+    { cpus: 32, load: 0.2, freeMemoryPercent, cpuUsage: idle === null ? undefined : { idle, ioWait } }, state, 0);
+  assert.equal(run(85, 0, 60, config(raw)).quota, 320);
+  assert.equal(run(null).quota, 320);
+  assert.equal(run(59).quota, 320);
+  assert.equal(run(60).quota, 480);
+  assert.equal(run(40).quota, 480);
+  assert.equal(run(39).quota, 320);
+  assert.equal(run(80, 5).quota, 320);
+  assert.equal(run(80, 0, 19).quota, 320);
+  assert.equal(run(80, 0, 9).quota, 240);
+  assert.equal(run(80, 0, 60, config({ ...raw, linuxIdleCpuBoostPercent: 20, maxCpuQuotaPercent: 350 })).quota, 350);
+  assert.equal(run(null).quota, 320);
+  for (const invalid of [-1, 1.5, 21, '20', null]) {
+    assert.throws(() => config({ ...raw, linuxIdleCpuBoostPercent: invalid }), /Invalid autoscale configuration/);
+  }
+  assert.throws(() => config({ cpuBudgetPercent: 90, linuxIdleCpuBoostPercent: 11 }), /Invalid autoscale configuration/);
+});
+test('idle CPU leaves the pressure latch, queue grace, memory reserve and pool size in force', () => {
+  const f = fixture(3, 3, 4);
+  const c = config({ minRunners: 2, maxRunners: 4, cpuBudgetPercent: 40, linuxIdleCpuBoostPercent: 20 });
+  const host = { cpus: 32, load: 1.4, freeMemoryPercent: 60, cpuUsage: { idle: 65, ioWait: 0 } };
+  const state = {};
+  const data = { ...f.data, queuedAt: [0, 0, 0, 0] };
+  const fresh = plan(c, data, f.local, host, state, 1000);
+  assert.equal(fresh.pressure, true);
+  assert.deepEqual(fresh.start, []);
+  const aged = plan(c, data, f.local, host, state, 61000);
+  assert.equal(aged.quota, 400);
+  assert.equal(aged.start.length, 1);
+  const low = plan(c, data, f.local, { ...host, freeMemoryPercent: 5 }, state, 62000);
+  assert.deepEqual(low.start, []);
+  assert.equal(low.quota, 320);
 });
 test('memory pressure blocks growth even with low CPU load', () => {
   const f = fixture(6, 6);
