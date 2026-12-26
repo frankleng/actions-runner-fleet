@@ -74,6 +74,7 @@
 !runnerctl-app/native/runnerctl-procstats.c
 !runnerctl-app/package.json
 !runnerctl-app/pnpm-lock.yaml
+!runnerctl-app/tests/runnerctl-autoscale-refill.test.mjs
 !runnerctl-app/tests/runnerctl-autoscale-service.test.mjs
 !runnerctl-app/tests/runnerctl-autoscale-worker.test.mjs
 !runnerctl-app/tests/runnerctl-autoscale.test.mjs
