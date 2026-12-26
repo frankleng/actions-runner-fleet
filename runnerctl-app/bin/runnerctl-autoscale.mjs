@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseRegistry, parseServiceStatusOutput } from '../lib/runnerctl-core.mjs';
 import { AutoscaleError, validateConfig, githubClient, snapshot, hostSample, plan, cpuPolicy, effectiveQuota, reservationDecision, runnerListEndpoint, nextGithubPollAt, localSharing, slotQuotas,
+  refillWindow, refillCandidates, runnerSnapshot, REFILL_RATE_FLOOR,
   githubFailure, trackHealth, healthWriteDue, HEALTH_FILE } from '../lib/runnerctl-autoscale.mjs';
 
 import { acquireControllerLock, configureController, boundControllerLog } from '../lib/runnerctl-autoscale-service.mjs';
@@ -212,12 +213,68 @@ async function publishGeneration(c, name, slot, api) {
     if (error.definiteRejection) await fs.unlink(file('.autoscale-reservation.json'));
     throw error;
   }
-  await fs.writeFile(file('.autoscale-generation.json'), JSON.stringify({ id: JSON.parse(files['.runner']).agentId }), { mode: 0o600 });
+  const id = JSON.parse(files['.runner']).agentId;
+  await fs.writeFile(file('.autoscale-generation.json'), JSON.stringify({ id }), { mode: 0o600 });
   await fs.writeFile(file('.autoscale-request.tmp'), JSON.stringify(files), { mode: 0o600, flag: 'wx' });
   await fs.link(file('.autoscale-request.tmp'), file('.autoscale-request.json'));
   await fs.unlink(file('.autoscale-request.tmp'));
   await fs.unlink(file('.autoscale-reservation.json'));
+  Object.assign(slot, { id, active: true });
 }
+
+// The worker publishes "ready" after cleanup. A just-issued request may
+// still be waiting for the worker to pick it up in that same state.
+async function finished(directory) {
+  try {
+    if ((await readJson(path.join(directory, '.autoscale-state.json')))?.phase !== 'ready') return false;
+    const files = await fs.readdir(directory);
+    return !['.autoscale-request.json', '.autoscale-request.tmp', '.autoscale-inflight.json', '.runner',
+      '.credentials', '.credentials_rsaparams'].some(file => files.includes(file));
+  } catch { return false; }
+}
+
+async function refillBetweenPolls(c, window, api, state, deadline, signal) {
+  // Check local state once per second. Leave the regular poll its original
+  // deadline, and never rely on a queue sample for more than 30 seconds.
+  const expires = Math.min(deadline, window.expires);
+  const until = Math.min(deadline - 3000, expires);
+  while (!signal.aborted && Date.now() < until) {
+    await sleep(Math.min(1000, until - Date.now()), undefined, { signal });
+    const done = await Promise.all([...window.generations.values()].map(slot => finished(slot.directory)));
+    if (done.filter(Boolean).length < window.completions) continue;
+    if (signal.aborted || hostSample().freeMemoryPercent < c.minFreeMemoryPercent) return;
+    const raw = await readJson(configPath);
+    if (!raw?.runners || JSON.stringify(validateConfig(raw)) !== JSON.stringify(c)) return;
+    const local = await localRunners(c);
+    if (signal.aborted || Date.now() >= expires) return;
+    const remote = await runnerSnapshot(c, api, local);
+    let started = 0;
+    for (const name of refillCandidates(c, window, local, remote)) {
+      const slot = local.get(name);
+      // Updates, service changes, and quota adjustments stay on the regular
+      // path. A replacement must never inherit a prior job's CPU boost.
+      const target = updatePlatform && c.runnerUpdates !== 'off' ? updateState.target : null;
+      if (!Number.isFinite(slot.quota) || (target && !slot.runnerVersion) || outdated(slot, target) || versionDeprecated(slot.runnerVersion) ||
+          !await finished(slot.directory)) continue;
+      if (signal.aborted || Date.now() >= expires || api.rate.remaining < REFILL_RATE_FLOOR) break;
+      const host = hostSample(c, state);
+      if (host.freeMemoryPercent < c.minFreeMemoryPercent) break;
+      if (slot.quota > cpuPolicy(c, window.generations.size, host, state).quota) continue;
+      try { await publishGeneration(c, name, slot, api); }
+      catch (error) {
+        if (!error.registrationFailure) {
+          state.failedStarts ??= new Set();
+          state.failedStarts.add(name);
+        }
+        throw error;
+      }
+      started++;
+    }
+    console.log(JSON.stringify({ mode: 'refill', started, rateRemaining: api.rate.remaining }));
+    return;
+  }
+}
+
 async function resolveReservations(c, api, local) {
   const reserved = [...local.values()].filter(slot => slot.reservation);
   if (!reserved.length) return;
@@ -535,6 +592,7 @@ try {
     do {
       let localReport;
       let api;
+      let refill;
       const poll = { at: Date.now(), outcome: 'local' };
       try {
         await boundControllerLog(root);
@@ -577,6 +635,7 @@ try {
           await maintainRunnerFiles(c, api, local, target);
           unavailable = [...local.values()].filter(r => r.unavailable).length;
         }
+        const snapshotAt = Date.now();
         const data = await snapshot(c, api, local);
         Object.assign(poll, { githubOk: true, observed: { queued: data.queued, online: data.online, busy: data.runners.filter(r => r.busy).length } });
         const remoteUnavailable = data.runners.filter(r => r.unavailable && !local.get(r.name).unavailable).length;
@@ -626,6 +685,9 @@ try {
           }
         }
 
+        if (reportHealth && c.refillOnCompletion && currentHost.freeMemoryPercent >= c.minFreeMemoryPercent) {
+          refill = refillWindow(c, p, local, data, api.rate.remaining, snapshotAt);
+        }
         poll.outcome = 'ok';
         console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', queued: p.queued, waiting: p.waiting, active: p.active, unavailable,
           busy: p.busy, desired: p.desired, pressure: p.pressure, cpuQuotaPercent: p.quota,
@@ -651,7 +713,24 @@ try {
       if (reportHealth) await recordHealth(poll);
       if (watch && !quitting) {
         sleeper = new AbortController();
-        await sleep(c.intervalSeconds * 1000, undefined, { signal: sleeper.signal }).catch(() => {});
+        const deadline = Date.now() + c.intervalSeconds * 1000;
+        if (refill) {
+          try {
+            await refillBetweenPolls(c, refill, api, state, deadline, sleeper.signal);
+          } catch (error) {
+            if (!quitting) {
+              console.error('Early refill deferred; leaving the slot for the regular poll');
+              const failure = githubFailure(error);
+              // A secondary limit can arrive even with a high primary balance.
+              if (failure?.kind === 'rate-limit') githubNotBefore = Date.now() + 60000;
+              if (failure) await recordHealth({ at: Date.now(), outcome: 'failed', failure, tokenSource: poll.tokenSource });
+            }
+          }
+          githubNotBefore = Math.max(githubNotBefore, nextGithubPollAt(api.rate, Date.now()));
+        }
+        if (!quitting && Date.now() < deadline) {
+          await sleep(deadline - Date.now(), undefined, { signal: sleeper.signal }).catch(() => {});
+        }
       }
     } while (watch && !quitting);
   }

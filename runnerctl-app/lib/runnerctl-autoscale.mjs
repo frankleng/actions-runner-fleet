@@ -30,9 +30,11 @@ export function validateConfig(raw, hardware) {
     dockerMemoryGiB: 20, minFreeMemoryPercent: 10, cpuBudgetPercent: 80, pressureCpuBudgetPercent: 30,
     minCpuQuotaPercent: hardwareMinCpuQuota(hardware?.cpus), maxCpuQuotaPercent: 800, pressureQueueGraceSeconds: 60 };
   const allowed = new Set([...Object.keys(defaults), 'scope', 'target', 'repositories', 'runners', 'labels', 'runnerGroupId', 'baselineRunners',
-    'runnerUpdates', 'runnerVersion', 'productionBranches']);
+    'runnerUpdates', 'runnerVersion', 'productionBranches', 'refillOnCompletion']);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.has(k))) fail();
-  const c = { ...defaults, productionBranches: ['master', 'release/candidate-*'], baselineRunners: [], runnerUpdates: 'auto', runnerVersion: null, ...raw };
+  const c = { ...defaults, productionBranches: ['master', 'release/candidate-*'], baselineRunners: [], runnerUpdates: 'auto', runnerVersion: null,
+    refillOnCompletion: false, ...raw };
+  if (typeof c.refillOnCompletion !== 'boolean') fail();
   if (!Array.isArray(c.productionBranches) || c.productionBranches.some(branch =>
     typeof branch !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_./-]*\*?$/.test(branch))) fail();
   // Runner updates: "auto" follows the latest release (or runnerVersion when
@@ -305,7 +307,7 @@ function productionRun(c, run, repo) {
     : run.head_branch === branch);
 }
 
-export async function snapshot(c, api, local) {
+export async function runnerSnapshot(c, api, local) {
   const remote = await api(runnerListEndpoint(c), 'runners');
   const runners = [...c.baselineRunners, ...c.runners].map(name => {
     const matches = remote.filter(r => r.name === name);
@@ -322,6 +324,14 @@ export async function snapshot(c, api, local) {
     }
     return { name, busy: slot.active && r?.busy === true, registered: !!r };
   });
+  // Pool runners GitHub reports online; health alerts when jobs queue with none.
+  const names = new Set([...c.baselineRunners, ...c.runners]);
+  const online = remote.filter(r => names.has(r?.name) && r.status === 'online').length;
+  return { runners, online };
+}
+
+export async function snapshot(c, api, local) {
+  const { runners, online } = await runnerSnapshot(c, api, local);
   const eligible = new Set(c.labels.map(l => l.toLowerCase()));
   // When each matching queued job was created; null when GitHub omits it.
   const queuedAt = [];
@@ -356,9 +366,6 @@ export async function snapshot(c, api, local) {
       }
     }, abort);
   }, abort);
-  // Pool runners GitHub reports online; health alerts when jobs queue with none.
-  const names = new Set([...c.baselineRunners, ...c.runners]);
-  const online = remote.filter(r => names.has(r?.name) && r.status === 'online').length;
   return { runners, queued: queuedAt.length, queuedAt, online, priorityQueued, priorityRunners };
 }
 
@@ -518,6 +525,52 @@ export function plan(c, { runners, queued, queuedAt = [], priorityQueued = new S
   const quotas = slotQuotas(c, local, host, state, now, quota);
   return { queued, waiting, priorityQueued: priorityQueued.size, quotas, active: active.length, busy, desired, pressure: !!state.pressure, quota,
     start: start.map(r => r.name), spares: eligible.slice(start.length).map(r => r.name), retiring: Math.max(0, active.length - desired) };
+}
+
+// A single extra runner-list read between full polls is optional. Leave twice
+// the usual backoff threshold for the other controllers sharing this login.
+export const REFILL_RATE_FLOOR = 2 * RATE_FLOOR;
+
+export function refillWindow(c, p, local, data, remaining, snapshotAt = Date.now()) {
+  if (!c.refillOnCompletion || c.baselineRunners.length || !Number.isFinite(remaining) ||
+      remaining < REFILL_RATE_FLOOR || data.runners.some(r => r.unavailable)) return null;
+  const generations = new Map();
+  for (const [name, slot] of local) {
+    if (slot.unavailable) return null;
+    if (!slot.active) continue;
+    if (!Number.isSafeInteger(slot.id) || slot.id < 1) return null;
+    generations.set(name, { id: slot.id, directory: slot.directory });
+  }
+  // Count warm/starting listeners against the jobs already past the queue
+  // grace period (or prioritized). Never grow the pool from this observation.
+  if (generations.size !== p.desired || p.desired < c.minRunners || p.desired > c.maxRunners) return null;
+  const excess = data.queueAgeMs > 0 ? 0 : Math.max(0, p.waiting - (p.desired - p.busy));
+  const completions = excess ? 1 : p.desired - c.minRunners + 1;
+  return { generations, excess, completions, expires: snapshotAt + 30000 };
+}
+
+// A local ready notification is only a hint. After re-reading all lifecycle
+// files and GitHub identities, replace only the same completed generations.
+export function refillCandidates(c, window, local, { runners }) {
+  let active = 0;
+  let busy = 0;
+  const ready = [];
+  for (const runner of runners) {
+    const slot = local.get(runner.name);
+    if (runner.unavailable || slot.unavailable || (runner.registered && !slot.active)) return [];
+    const previous = window.generations.get(runner.name);
+    if (!previous) {
+      if (slot.active) return [];
+      continue;
+    }
+    if (slot.id !== previous.id || slot.directory !== previous.directory) return [];
+    if (slot.active) {
+      active++;
+      if (runner.busy) busy++;
+    } else if (slot.running && slot.phase === 'ready') ready.push(runner.name);
+  }
+  const target = Math.min(window.generations.size, Math.max(c.minRunners, busy + window.excess));
+  return ready.slice(0, Math.max(0, target - active));
 }
 
 export function effectiveQuota(status, savedQuota) {

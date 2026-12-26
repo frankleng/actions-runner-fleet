@@ -849,6 +849,7 @@ hosts can claim queued jobs first.
 | --- | --- | --- |
 | `minRunners` / `maxRunners` | `auto` / `auto` | Derived from CPU and RAM; numeric values override sizing |
 | `intervalSeconds` | 60 | Delay between polls; minimum 15 seconds |
+| `refillOnCompletion` | `false` | Check for early replacements between polls in an all-ephemeral pool |
 | `cooldownSeconds` | 120 | Accepted for compatibility; ignored. Ephemeral listeners are consumed per job, so growth is never delayed |
 | `lowLoad` / `highLoad` | 0.6 / 1.0 | One-minute load average divided by available logical CPUs; on Windows, the busy CPU fraction between polls |
 | `dockerMemoryGiB` | 20 | Per Linux Actions job container, plus at most 2 GiB swap |
@@ -925,8 +926,35 @@ Retirement happens at job completion, not on a timer. A runner already
 listening for its first job remains available until it gets and finishes that
 job, even if demand falls meanwhile. It is never killed based on an idle
 snapshot. Parked services are small local supervisors with no job listener or
-active GitHub registration. Minimum capacity is replenished at the next
+active GitHub registration. By default, minimum capacity is replenished at the next
 successful poll with enough memory, so a short gap after simultaneous completions is expected.
+
+**Early refill.** For pools that often finish a job with more work waiting,
+add `"refillOnCompletion": true` to the private `autoscale.json` for each
+pool. Keep the existing names, labels, group, CPU and memory settings. For
+example, these pools can all opt in without changing their sizing or cadence.
+
+| Pool | Configured slots | `minRunners` | `maxRunners` | `intervalSeconds` |
+| --- | ---: | ---: | ---: | ---: |
+| Shared Linux | 16 | 2 | 4 | 20 |
+| Smaller shared Linux | 2 | 1 | 2 | 30 |
+| Short jobs | 2 | 2 | 2 | 15 |
+
+After a successful poll, the continuous controller checks local completion
+state once a second. It can refill the warm minimum or replace listeners for
+jobs already past the pressure grace period or marked for production priority.
+Idle listeners and new starts count against that demand. Another host may
+claim a job in the meantime, leaving a replacement idle. Only the regular
+poll can grow the pool or start a spare.
+
+At most once per interval, the controller rechecks the runner list with GitHub
+without repeating workflow or job scans. Each replacement still needs a fresh
+registration. The controller requires at least 1,000 remaining API requests,
+a recent poll (within 30 seconds), matching slot identities, a suitable CPU
+quota and enough free memory. It leaves maintenance and uncertain cases to
+the next regular poll. Look for `"mode":"refill"` and the `started` count in
+controller logs. Set the option to `false` to return to regular polling.
+Pools with baseline runners, one-off polls and previews always use regular polling.
 
 Linux CPU quotas cover service processes and their children. The applying Linux
 controller checks the local Docker daemon every five seconds, independently of
