@@ -69,6 +69,7 @@ overlay/bin/actions.runner.service.template
 overlay/env.sh
 overlay/runner-job-temp.sh
 overlay/runsvc.sh
+overlay/save-cpu-quota.mjs
 overlay/svc-systemd-user.sh
 overlay/svc.sh
 runnerctl-app/bin/runnerctl-autoscale.mjs

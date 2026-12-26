@@ -123,10 +123,16 @@ read_cpu_quota_percent() {
 
 persist_cpu_quota_percent() {
   local value="$1"
+  local node_bin="${RUNNER_ROOT}/externals/node24/bin/node"
 
   validate_cpu_quota_percent "${value}"
-  printf '%s\n' "${value}" > "${CPU_QUOTA_PATH}.tmp"
-  mv "${CPU_QUOTA_PATH}.tmp" "${CPU_QUOTA_PATH}"
+  # Reapplying a drifted live limit usually needs no disk update or Node process.
+  if [ -f "${CPU_QUOTA_PATH}" ] && [ ! -L "${CPU_QUOTA_PATH}" ] &&
+     cmp -s "${CPU_QUOTA_PATH}" <(printf '%s\n' "${value}"); then
+    return 0
+  fi
+  [ -x "${node_bin}" ] || node_bin=node
+  "${node_bin}" "${RUNNER_ROOT}/.kit-save-cpu-quota.mjs" "${RUNNER_ROOT}" "${value}"
 }
 
 render_service_unit() {
