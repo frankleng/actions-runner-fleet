@@ -628,9 +628,9 @@ try {
         }
 
         poll.outcome = 'ok';
-        console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', queued: p.queued, waiting: p.waiting, active: p.active, unavailable,
+        console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', queued: p.queued, waiting: c.warmSlots ? null : p.waiting, active: p.active, unavailable,
           busy: p.busy, desired: p.desired, pressure: p.pressure, cpuQuotaPercent: p.quota,
-          productionQueued: p.priorityQueued, productionBusy: p.quotas.priority,
+          productionQueued: c.warmSlots ? null : p.priorityQueued, productionBusy: c.warmSlots ? null : p.quotas.priority,
           productionCpuQuotaPercent: p.quotas.production, backgroundCpuQuotaPercent: p.quotas.regular,
           ...(c.linuxIdleCpuBoostPercent ? { cpuBoostPercent: state.cpuBoostPercent,
             idleCpuPercent: currentHost.cpuUsage ? Math.round(currentHost.cpuUsage.idle * 100) / 100 : null,

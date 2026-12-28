@@ -1438,6 +1438,11 @@ CLI still reads its original config. Do not start another controller.
 Health timers run every five minutes. When no alert destination file exists,
 `health --journal` reports warnings locally and returns failure for errors.
 
+Fixed warm pools check runner registrations and skip repository queue scans.
+Their queue and production counts are `null` in controller reports. Health
+checks flag a pool with no online listeners even when queue depth is unknown.
+Use the admission journal for local waits. Dynamic pools still scan the queue.
+
 Each slot stays warm. Its `labels` replace the pool labels at the next JIT
 registration. Omit generic labels for dedicated work. Verify the labels online
 in GitHub before switching workflows. A listener consumes one job, then the

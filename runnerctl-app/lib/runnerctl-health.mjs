@@ -55,7 +55,9 @@ export function autoscalerHealthProblems(health, { now, thresholdMs = DEFAULT_AU
   // online or nothing queued); while GitHub reads fail, nobody knows.
   if (!seen || !(now - seen.at <= staleAfter)) problems.push(hold('autoscaler-starved'));
   else if (Number.isFinite(health.queuedNoRunnersSince)) {
-    add('autoscaler-starved', `${seen.queued} job(s) queued for ${health.target} with none of the autoscaler's runners online since ${iso(health.queuedNoRunnersSince)}`,
+    const issue = seen.queued === null ? `no warm runners online for ${health.target}` :
+      `${seen.queued} job(s) queued for ${health.target} with none of the autoscaler's runners online`;
+    add('autoscaler-starved', `${issue} since ${iso(health.queuedNoRunnersSince)}`,
       { startedAt: health.queuedNoRunnersSince });
   }
   if (health.tokenSource === 'gh') {

@@ -339,8 +339,14 @@ export async function snapshot(c, api, local) {
     }
     return { name, busy: slot.active && r?.busy === true, registered: !!r };
   });
-  const eligible = (c.warmSlots ? Object.values(c.warmSlots) : [c])
-    .map(slot => new Set(slot.labels.map(l => l.toLowerCase())));
+  // Pool runners GitHub reports online; health alerts when jobs queue with none.
+  const names = new Set([...c.baselineRunners, ...c.runners]);
+  const online = remote.filter(r => names.has(r?.name) && r.status === 'online').length;
+  // Fixed warm pools refill every available slot. Scanning every repo's
+  // runs and jobs cannot change that decision and can exhaust the shared
+  // GitHub budget needed to replace listeners. Admission sees the real jobs.
+  if (c.warmSlots) return { runners, queued: null, online };
+  const eligible = new Set(c.labels.map(l => l.toLowerCase()));
   // When each matching queued job was created; null when GitHub omits it.
   const queuedAt = [];
   const priorityQueued = new Set();
@@ -362,7 +368,7 @@ export async function snapshot(c, api, local) {
             job.labels.some(l => typeof l !== 'string')) throw new AutoscaleError('Invalid workflow job');
         if (jobs.has(job.id)) continue;
         jobs.add(job.id);
-        if (job.status === 'queued' && job.labels.length && eligible.some(pool => job.labels.every(l => pool.has(l.toLowerCase())))) {
+        if (job.status === 'queued' && job.labels.length && job.labels.every(l => eligible.has(l.toLowerCase()))) {
           if (priority) priorityQueued.add(queuedAt.length);
           const created = Date.parse(job.created_at);
           queuedAt.push(Number.isFinite(created) ? created : null);
@@ -374,9 +380,6 @@ export async function snapshot(c, api, local) {
       }
     }, abort);
   }, abort);
-  // Pool runners GitHub reports online; health alerts when jobs queue with none.
-  const names = new Set([...c.baselineRunners, ...c.runners]);
-  const online = remote.filter(r => names.has(r?.name) && r.status === 'online').length;
   return { runners, queued: queuedAt.length, queuedAt, online, priorityQueued, priorityRunners };
 }
 
@@ -501,7 +504,7 @@ export function plan(c, { runners, queued, queuedAt = [], priorityQueued = new S
     return slot.active && !(slot.parked && r.registered === false);
   });
   const busy = runners.filter(r => r.busy).length;
-  let desired = Math.max(c.minRunners, Math.min(c.maxRunners, busy + queued));
+  let desired = c.warmSlots ? c.maxRunners : Math.max(c.minRunners, Math.min(c.maxRunners, busy + queued));
   // Runner jobs raise host load themselves, so only latched pressure (not "not idle") holds growth back.
   const { pressure } = cpuPolicy(c, active.length, host, state);
   // Under CPU pressure a fresh job waits one grace period for the host to
@@ -579,7 +582,7 @@ export function trackHealth(previous, poll, c, pid = process.pid) {
   if (poll.observed) {
     const { queued, online, busy } = poll.observed;
     next.observed = { at: poll.at, queued, online, busy };
-    next.queuedNoRunnersSince = queued > 0 && online === 0 ? prev.queuedNoRunnersSince ?? poll.at : null;
+    next.queuedNoRunnersSince = (c.warmSlots || queued > 0) && online === 0 ? prev.queuedNoRunnersSince ?? poll.at : null;
   }
   const authFailed = poll.outcome === 'failed' && AUTH_FAILURE_KINDS.includes(poll.failure?.kind);
   // Only a poll whose GitHub calls authenticated ends the outage.

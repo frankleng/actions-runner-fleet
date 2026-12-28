@@ -961,7 +961,7 @@ test('owner-only files get a protected owner-only access list on Windows and mod
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test('dedicated warm slots cannot combine labels across listeners or share a CPU ceiling', async () => {
+test('dedicated warm slots refill without queue scans and retain per-slot labels and CPU limits', async () => {
   const warmSlots = { build: { labels: ['build'], cpuPercent: 600, dockerGiB: 20 },
     fast: { labels: ['fast'], cpuPercent: 200, dockerGiB: 4 } };
   const raw = { minRunners: 2, maxRunners: 2, runners: ['build', 'fast'], warmSlots };
@@ -969,10 +969,19 @@ test('dedicated warm slots cannot combine labels across listeners or share a CPU
   assert.throws(() => config({ ...raw, warmSlots: { fast: warmSlots.fast } }));
   const c = config(raw);
   const local = new Map(c.runners.map(name => [name, { active: false, phase: 'ready' }]));
-  const api = async (url, key) => key === 'runners' ? [] : key === 'workflow_runs' ? [{ id: 1 }] :
-    [['fast'], ['build', 'fast'], ['build'], ['Linux']].map((labels, id) => ({ id, labels, status: 'queued' }));
+  const api = async (url, key) => {
+    assert.equal(key, 'runners');
+    return [];
+  };
   const data = await snapshot(c, api, local);
-  assert.equal(data.queued, 2);
+  assert.equal(data.queued, null);
+  const health = trackHealth(null, { at: 50, outcome: 'ok', githubOk: true, observed: data }, c);
+  assert.equal(health.queuedNoRunnersSince, 50);
+  const next = trackHealth(health, { at: 90, outcome: 'ok', githubOk: true, observed: { ...data, online: 1 } }, c);
+  assert.equal(next.queuedNoRunnersSince, null);
+  const wrong = await snapshot(c, async () => [{ name: 'fast', id: 42, status: 'online', busy: false,
+    labels: [{ name: 'build' }] }], new Map(local).set('fast', { active: true, id: 42 }));
+  assert.equal(wrong.runners.find(r => r.name === 'fast').unavailable, true);
   const result = plan(c, data, local, { cpus: 32, load: 0.1, freeMemoryPercent: 80 }, {}, 1);
   assert.deepEqual(result.start, c.runners);
   assert.equal(result.quotas.forSlot('fast'), 200);
