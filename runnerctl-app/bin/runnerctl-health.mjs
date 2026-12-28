@@ -13,7 +13,7 @@ import { diagnoseBlockedSlot, SLOT_UPDATE_JOURNAL, UPDATE_STATE_FILE } from '../
 import { findProblems, planAlert, groupByOrg, githubRunnerPath, renderAlertMarkdown, realProblems, DEFAULT_THRESHOLD_MS, DEFAULT_AUTOSCALE_THRESHOLD_MS } from '../lib/runnerctl-health.mjs';
 
 const exec = promisify(execFile);
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const root = process.env.RUNNER_FLEET_STATE_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const args = process.argv.slice(2);
 if (args.includes('--help')) {
   console.log(`Usage: runnerctl health [--dry-run] [--threshold-minutes N] [--autoscale-threshold-minutes N] [--install|--uninstall]
@@ -29,11 +29,13 @@ recovers:
 - webhook: a JSON POST to RUNNER_HEALTH_WEBHOOK_URL or the private file
   .health-webhook (mode 0600)
 --dry-run prints the report without saving state or sending anything.
+--journal does the same and exits nonzero on errors, keeping warnings visible.
 --install adds a systemd user timer (Linux) or a scheduled task (Windows) that
 runs the check every 5 minutes.`);
   process.exit(0);
 }
-const dryRun = args.includes('--dry-run');
+const localOnly = args.includes('--journal');
+const dryRun = localOnly || args.includes('--dry-run');
 const thresholdIndex = args.indexOf('--threshold-minutes');
 const thresholdMs = thresholdIndex >= 0 ? Number(args[thresholdIndex + 1]) * 60000 : DEFAULT_THRESHOLD_MS;
 if (!Number.isFinite(thresholdMs) || thresholdMs < 0) { console.error('Invalid --threshold-minutes'); process.exit(1); }
@@ -226,7 +228,7 @@ try {
   if (dryRun) {
     console.log(JSON.stringify({ ...report, details: current.map(({ key, ...p }) => ({ ...p,
       firstSeen: new Date(plans[p.org ?? 'unknown'].state.firstSeen[key]).toISOString() })) }, null, 2));
-    process.exit(0);
+    process.exit(localOnly && current.some(p => p.severity !== 'warning') ? 1 : 0);
   }
   const saved = { host, orgs: { ...previousByOrg } };
   let failure;

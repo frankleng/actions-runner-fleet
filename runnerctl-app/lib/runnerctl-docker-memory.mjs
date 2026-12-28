@@ -28,8 +28,8 @@ export function dockerLimits(memory, total, capGiB) {
 
 export async function enforceDockerMemory(c, registry, docker = localDocker) {
   const names = new Set([...c.runners, ...c.baselineRunners]);
-  const roots = new Set(parseRegistry(registry).filter(r => names.has(r.name))
-    .map(r => path.resolve(r.directory, '_work')));
+  const roots = new Map(parseRegistry(registry).filter(r => names.has(r.name))
+    .map(r => [path.resolve(r.directory, '_work'), c.warmSlots?.[r.name]?.dockerGiB ?? c.dockerMemoryGiB]));
   if (!roots.size) return 0;
   const list = await docker(['ps', '--quiet', '--no-trunc', '--filter', 'volume=/__w']);
   let changed = 0;
@@ -40,7 +40,7 @@ export async function enforceDockerMemory(c, registry, docker = localDocker) {
       const row = await docker(['inspect', '--type', 'container', '--format', format, id]);
       const match = /^([0-9a-f]{64}) (\d+) (-?\d+) (".*")$/.exec(row);
       if (!match || match[1] !== id || !roots.has(JSON.parse(match[4]))) continue;
-      const limits = dockerLimits(Number(match[2]), Number(match[3]), c.dockerMemoryGiB);
+      const limits = dockerLimits(Number(match[2]), Number(match[3]), roots.get(JSON.parse(match[4])));
       if (!limits) continue;
       await docker(['update', '--memory', String(limits.ram), '--memory-swap', String(limits.combined), id]);
       changed++;

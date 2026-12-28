@@ -17,7 +17,8 @@ import { checkDue, checkForUpdate, readUpdateState, writeUpdateState, readyTarge
 import { acquireLock } from '../../overlay/autoscale-lock.mjs';
 
 const exec = promisify(execFile);
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const kit = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const root = path.resolve(process.env.RUNNER_FLEET_STATE_ROOT || kit);
 const args = process.argv.slice(2);
 if (args.includes('--help')) {
   console.log(`Usage: runnerctl autoscale [--config FILE] [--dry-run] [--once] [--prepare] [--enable|--disable]
@@ -241,7 +242,7 @@ async function resolveReservations(c, api, local) {
 }
 // Runner updates. Windows slots stay on the pinned version (see README).
 const updatePlatform = rollSupported() ? runnerPlatform() : null;
-const overlayDir = path.join(root, 'overlay');
+const overlayDir = path.join(kit, 'overlay');
 const ROLLS_PER_POLL = 4;
 const rolls = rollAttempts();
 const canRoll = slot => rolls.allowed(slot, Date.now());

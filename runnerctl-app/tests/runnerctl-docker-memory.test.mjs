@@ -23,7 +23,7 @@ test('only updates the configured runner workspace and preserves stricter caps',
   const updates = [];
   const rows = ['0 0 "/kit with spaces/one/_work"', '0 0 "/kit/two/_work"',
     '0 0 "/kit with spaces/one/_work/other"', '123456789 123456789 "/kit with spaces/one/_work"'];
-  const count = await enforceDockerMemory({ ...c, dockerMemoryGiB: 12 }, registry, async args => {
+  const count = await enforceDockerMemory({ ...c, warmSlots: { one: { dockerGiB: 12 } } }, registry, async args => {
     if (args[0] === 'ps') return ids.join('\n');
     if (args[0] === 'inspect') return args.at(-1) + ' ' + rows[ids.indexOf(args.at(-1))];
     updates.push(args);

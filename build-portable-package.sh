@@ -32,6 +32,8 @@ package_root="${temp_dir}/${PACKAGE_NAME}"
 
 mkdir -p "${package_root}/runnerctl-app" "${package_root}/patches" "${OUTPUT_DIR}"
 mkdir -p "${package_root}/docs/images"
+mkdir -p "${package_root}/linux"
+cp "${ROOT_DIR}"/linux/{admission.py,install.py,seed-registry.sh,edgecode-jammy.Dockerfile} "${package_root}/linux/"
 
 cp "${ROOT_DIR}/bootstrap.sh" "${package_root}/bootstrap.sh"
 cp "${ROOT_DIR}/configure-host-temp.sh" "${package_root}/configure-host-temp.sh"

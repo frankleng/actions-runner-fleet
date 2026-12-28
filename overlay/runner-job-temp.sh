@@ -178,6 +178,10 @@ contain_job_processes() {
 
 case "$(basename "${BASH_SOURCE[0]}")" in
   runner-job-started.sh)
+    if [ -f "${runner_root}/job-hooks/admission.py" ]; then
+      worker="$(job_worker_pid)"
+      /usr/bin/python3 -I "${runner_root}/job-hooks/admission.py" request "${worker}"
+    fi
     # Also removes leftovers from a cancelled job whose completion hook never ran.
     clean_job_tmp
     contain_job_processes started || true

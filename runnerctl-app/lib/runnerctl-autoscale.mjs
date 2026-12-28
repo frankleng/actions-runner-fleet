@@ -30,7 +30,7 @@ export function validateConfig(raw, hardware) {
     dockerMemoryGiB: 20, minFreeMemoryPercent: 10, cpuBudgetPercent: 80, pressureCpuBudgetPercent: 30,
     minCpuQuotaPercent: hardwareMinCpuQuota(hardware?.cpus), maxCpuQuotaPercent: 800, pressureQueueGraceSeconds: 60 };
   const allowed = new Set([...Object.keys(defaults), 'scope', 'target', 'repositories', 'runners', 'labels', 'runnerGroupId', 'baselineRunners',
-    'runnerUpdates', 'runnerVersion', 'productionBranches']);
+    'runnerUpdates', 'runnerVersion', 'productionBranches', 'warmSlots']);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !allowed.has(k))) fail();
   const c = { ...defaults, productionBranches: ['master', 'release/candidate-*'], baselineRunners: [], runnerUpdates: 'auto', runnerVersion: null, ...raw };
   if (!Array.isArray(c.productionBranches) || c.productionBranches.some(branch =>
@@ -75,6 +75,23 @@ export function validateConfig(raw, hardware) {
       c.minCpuQuotaPercent > c.maxCpuQuotaPercent || c.pressureCpuBudgetPercent > c.cpuBudgetPercent ||
       [c.minFreeMemoryPercent, c.cpuBudgetPercent, c.pressureCpuBudgetPercent].some(v => v > 100)) fail();
   if (c.linuxIdleCpuBoostPercent > 20 || c.cpuBudgetPercent + c.linuxIdleCpuBoostPercent > 100) fail();
+  // Dedicated listeners must replenish independently of demand in other lanes.
+  // Keep the existing dynamic planner for homogeneous pools.
+  if (c.warmSlots !== undefined) {
+    if (!c.warmSlots || typeof c.warmSlots !== 'object' || Array.isArray(c.warmSlots) ||
+        c.baselineRunners.length || c.minRunners !== c.runners.length || c.maxRunners !== c.runners.length ||
+        Object.keys(c.warmSlots).length !== c.runners.length) fail();
+    for (const name of c.runners) {
+      const slot = c.warmSlots[name];
+      if (!Object.hasOwn(c.warmSlots, name) || !slot || !Array.isArray(slot.labels) ||
+          !slot.labels.length || slot.labels.length > 100 ||
+          slot.labels.some(l => typeof l !== 'string' || !part.test(l)) ||
+          new Set(slot.labels.map(l => l.toLowerCase())).size !== slot.labels.length ||
+          !Number.isSafeInteger(slot.cpuPercent) || slot.cpuPercent < 1 || slot.cpuPercent > c.maxCpuQuotaPercent ||
+          !Number.isSafeInteger(slot.dockerGiB) || slot.dockerGiB < 1 || slot.dockerGiB > c.dockerMemoryGiB ||
+          Object.keys(slot).some(k => !['labels', 'cpuPercent', 'dockerGiB'].includes(k))) fail();
+    }
+  }
   // The automatic floor may otherwise grant more than the entire host to
   // background work. Operator-specified minimums remain hard bounds.
   Object.defineProperty(c, 'backgroundFloor', {
@@ -181,7 +198,7 @@ export function githubClient(token, fetchImpl = fetch, etags = new Map()) {
       response = await fetchImpl(`https://api.github.com${runnerEndpoint(c)}/generate-jitconfig`, {
         method: 'POST', headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json',
           'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28' },
-        body: JSON.stringify({ name, runner_group_id: c.runnerGroupId, labels: c.labels, work_folder: '_work' }),
+        body: JSON.stringify({ name, runner_group_id: c.runnerGroupId, labels: c.warmSlots?.[name]?.labels ?? c.labels, work_folder: '_work' }),
         redirect: 'error', signal: AbortSignal.timeout(15000)
       });
     } catch { throw githubError('GitHub registration failed; check for an orphan registration before retrying', 'network'); }
@@ -317,12 +334,13 @@ export async function snapshot(c, api, local) {
     if (r && (typeof r.busy !== 'boolean' || !['online', 'offline'].includes(r.status) ||
         !Number.isSafeInteger(r.id) || r.id !== slot.id || !Array.isArray(r.labels) ||
         r.labels.some(l => typeof l.name !== 'string') ||
-        c.labels.some(l => !r.labels.some(v => v.name.toLowerCase() === l.toLowerCase())))) {
+        (c.warmSlots?.[name]?.labels ?? c.labels).some(l => !r.labels.some(v => v.name.toLowerCase() === l.toLowerCase())))) {
       return { name, registered: true, unavailable: true, busy: false };
     }
     return { name, busy: slot.active && r?.busy === true, registered: !!r };
   });
-  const eligible = new Set(c.labels.map(l => l.toLowerCase()));
+  const eligible = (c.warmSlots ? Object.values(c.warmSlots) : [c])
+    .map(slot => new Set(slot.labels.map(l => l.toLowerCase())));
   // When each matching queued job was created; null when GitHub omits it.
   const queuedAt = [];
   const priorityQueued = new Set();
@@ -344,7 +362,7 @@ export async function snapshot(c, api, local) {
             job.labels.some(l => typeof l !== 'string')) throw new AutoscaleError('Invalid workflow job');
         if (jobs.has(job.id)) continue;
         jobs.add(job.id);
-        if (job.status === 'queued' && job.labels.length && job.labels.every(l => eligible.has(l.toLowerCase()))) {
+        if (job.status === 'queued' && job.labels.length && eligible.some(pool => job.labels.every(l => pool.has(l.toLowerCase())))) {
           if (priority) priorityQueued.add(queuedAt.length);
           const created = Date.parse(job.created_at);
           queuedAt.push(Number.isFinite(created) ? created : null);
@@ -442,6 +460,10 @@ export function localSharing(c, state, active, now) {
 // Reuse the last assignment in the local-only part of a poll. A new
 // registration in the same slot must never inherit its predecessor's boost.
 export function slotQuotas(c, local, host, state, now, quota) {
+  if (c.warmSlots) {
+    const priority = [...(state.assignments?.values() ?? [])].filter(a => a.priority).length;
+    return { regular: quota, production: quota, priority, forSlot: name => Math.min(quota, c.warmSlots[name].cpuPercent) };
+  }
   const equal = { regular: quota, production: quota, priority: 0, forSlot: () => quota };
   if (!state.assignments || now - state.sharingAt > 3 * c.intervalSeconds * 1000) return equal;
   const working = new Map();
@@ -505,7 +527,11 @@ export function plan(c, { runners, queued, queuedAt = [], priorityQueued = new S
   // left 0.6 CPU per job and timed out a five-minute job). A listener that
   // takes work before the next poll may overshoot the budget briefly; cgroup
   // weights share contended CPU, and the next poll recomputes.
-  const sharing = Math.max(1, Math.min(active.length + start.length, busy + queued));
+  // A waiting job may only match one dedicated slot. Counting it against
+  // every idle class would throttle unrelated workers. The Linux coordinator
+  // reserves CPU before a warm listener starts its job.
+  const sharing = c.warmSlots ? Math.max(1, busy) :
+    Math.max(1, Math.min(active.length + start.length, busy + queued));
   const assignments = new Map();
   for (const runner of runners) {
     const slot = local.get(runner.name);

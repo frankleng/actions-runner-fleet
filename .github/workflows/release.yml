@@ -64,6 +64,10 @@ jobs:
       - name: Node tests
         run: pnpm --dir runnerctl-app test
 
+      - name: Host admission tests
+        if: runner.os == 'Linux'
+        run: python3 -B -m unittest discover -s tests -p test_admission.py
+
       - name: Package smoke test
         run: /bin/bash tests/portable-package-smoke.sh
 

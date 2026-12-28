@@ -1385,6 +1385,107 @@ local execution policy blocks unsigned scripts. Behaviour on Windows:
 `manage-runners.ps1 register` or autoscaling instead. `security-audit.sh` runs
 in Git Bash, which Git for Windows installs.
 
+## Linux hosts shared by multiple pools
+
+Use this optional mode on 32-thread Linux hosts with systemd user services,
+cgroup v2, PSI, Python 3.11+, and the local Docker daemon. Each existing kit
+retains its own GitHub scope, token source, group and repository allowlist.
+Only the local admission service sees the combined workload. Run the service
+and runners as the same user. This is a scheduling mechanism for trusted
+runners. Separate untrusted code and secrets using isolated hosts.
+
+Keep a private profile outside the checkout, for example
+`~/.config/runnerctl/profile.json` with mode 0600. The following example uses
+two previously prepared ephemeral slots. Replace the root, target, names and
+disk path. Include every participating pool in a single profile.
+
+```json
+{
+  "disk": "/",
+  "budget": 42,
+  "reserve": 16,
+  "emergency": 3.5,
+  "roles": {
+    "general": {"priority": 3, "cpu": 4, "ram": 9, "high": 14, "max": 22},
+    "deploy": {"priority": 1, "cpu": 4, "ram": 6, "high": 10, "max": 18,
+               "labels": ["release-linux", "docker"], "dockerGiB": 12}
+  },
+  "priorities": {"recovery": 0},
+  "pools": [
+    {"root": "/opt/runner-kit", "target": "example-org", "interval": 20,
+     "slots": {"ci-1": "general", "ci-2": "deploy"}}
+  ]
+}
+```
+
+From a stable kit directory run a preview, inspect the poll counts, then apply.
+
+```bash
+python3 -B linux/install.py ~/.config/runnerctl/profile.json
+python3 -B linux/install.py ~/.config/runnerctl/profile.json --apply
+systemctl --user status runnerctl-admission
+journalctl --user -u runnerctl-admission --since today
+systemctl --user list-timers 'runnerctl-health-*'
+```
+
+The installer uses the prepared kits' Node 24 runtimes and user units. It
+writes per-controller configs under `~/.config/runnerctl` and systemd drop-ins
+named `80-admission.conf`. It restarts the controllers, leaving runner services
+and their active jobs running. The original autoscale.json stays in place.
+Use the installer preview for the effective profile. The old kit's standalone
+CLI still reads its original config. Do not start another controller.
+Health timers run every five minutes. When no alert destination file exists,
+`health --journal` reports warnings locally and returns failure for errors.
+
+Each slot stays warm. Its `labels` replace the pool labels at the next JIT
+registration. Omit generic labels for dedicated work. Verify the labels online
+in GitHub before switching workflows. A listener consumes one job, then the
+normal controller replenishes it. Existing listeners keep their labels until
+consumed. Never rotate a busy registration to change its labels.
+
+Set memory values in GiB. Set the CI budget to physical RAM less the OS and
+development reserve and emergency margin. The coordinator charges each job
+the larger of its reservation and observed resident use, and checks remaining
+growth against MemAvailable. This accounts for unrelated processes and
+reclaimable cache. It checks disk, CPU idle time, swap writes and memory and I/O
+pressure. The CPU admission budget is 24 logical CPUs with a burst to 28.
+Lower priority jobs leave CPU and memory for releases. Priority 0 covers main,
+master, tags and release candidates. Priorities 1 through 4 cover deployment,
+short jobs, normal builds and background work. Optional job ID overrides can
+raise priority. The service never interrupts running jobs to grant a request.
+Waiting in the job-start hook counts against the workflow timeout.
+
+The service enforces CPU weights and soft and hard memory limits per unit.
+The controller enforces CPU quotas and watches Docker job containers with a
+matching workspace mount. Set CPU, RAM and swap limits in workflow container
+options too, including service containers. Docker runs outside the worker
+cgroup. The host budget is an admission threshold, not a hard aggregate limit.
+The journal reports waits, run and job IDs, sampled memory peaks in bytes, CPU
+and throttling in microseconds, and separate job-container metrics when present.
+Worker PID and process start time identify each grant, including across a
+coordinator restart. Worker exit releases the grant even after cancellation.
+
+To roll back, first route workflows away from dedicated labels and let existing
+jobs finish. Remove the installed admission hook file `job-hooks/admission.py`
+from participating slots, then remove only the installer drop-ins and reload
+the user manager. Restore the original controller configs and restart those
+controllers. Disable the admission service once all participating hooks are
+removed. Retire extra JIT listeners only after they drain.
+
+### Local release build image
+
+The optional Jammy image bundles native and ARM cross compilers and OpenSSL
+headers. Build once and seed each host from that same saved image. The seed
+script starts a read-only registry on loopback after writing the image.
+Choose a free port and a fresh volume for a new revision. Pin the digest
+reported by the registry in the consuming workflow. Check the digest on every
+host before switching workflows. A rebuild can change package versions.
+
+```bash
+docker build -t 127.0.0.1:5271/fleet/jammy:v1 - < linux/edgecode-jammy.Dockerfile
+docker save 127.0.0.1:5271/fleet/jammy:v1 | linux/seed-registry.sh
+```
+
 ## Test
 
 ```bash

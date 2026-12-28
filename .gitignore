@@ -101,3 +101,9 @@
 !tests/security-audit-smoke.sh
 !tests/systemd-user-service-smoke.sh
 !tests/windows-smoke.ps1
+!linux/
+!linux/admission.py
+!linux/install.py
+!linux/seed-registry.sh
+!linux/edgecode-jammy.Dockerfile
+!tests/test_admission.py

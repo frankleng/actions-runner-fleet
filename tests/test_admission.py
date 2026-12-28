@@ -1,0 +1,42 @@
+import unittest
+from linux.admission import choose
+
+CONFIG = dict(budget=42, reserve=16, emergency=3.5)
+HOST = dict(idle=65, free=50, disk=100, swapOut=0, memoryPSI=0, ioPSI=0)
+
+
+def job(ram=24, cpu=6, priority=3, at=0, resident=0):
+    return locals()
+
+
+class Admission(unittest.TestCase):
+    def test_simultaneous_heavy_jobs_do_not_double_spend(self):
+        a, b = job(), job(22)
+        self.assertEqual(choose(CONFIG, HOST, [], [a, b], 1), [a])
+        self.assertEqual(choose(CONFIG, HOST, [a], [b], 1), [])
+
+    def test_resident_memory_counts_once_and_growth_is_reserved(self):
+        host = dict(HOST, free=25)
+        self.assertFalse(choose(CONFIG, host, [job()], [job(10)], 1))
+        self.assertTrue(choose(CONFIG, host, [job(resident=21)], [job(10)], 1))
+        self.assertFalse(choose(CONFIG, host, [job(resident=32)], [job(10)], 1))
+
+    def test_deploy_gets_headroom_and_bypasses_soft_pressure(self):
+        release = job(6, 4, 1)
+        for field in ("swapOut", "ioPSI"):
+            self.assertEqual(choose(CONFIG, dict(HOST, **{field: 2000}), [], [job(), release], 1), [release])
+        self.assertFalse(choose(CONFIG, dict(HOST, free=8), [], [release], 1))
+        self.assertFalse(choose(CONFIG, dict(HOST, disk=2), [], [release], 1))
+        self.assertFalse(choose(CONFIG, dict(HOST, memoryPSI=8), [], [release], 1))
+
+    def test_cpu_bursts_only_on_idle_host(self):
+        active = [job(6, 8), job(6, 8), job(6, 6)]
+        self.assertTrue(choose(CONFIG, HOST, active, [job(4, 4)], 1))
+        self.assertFalse(choose(CONFIG, dict(HOST, idle=30), active, [job(4, 4)], 1))
+
+    def test_old_batch_waiter_yields_to_new_deployment(self):
+        jobs = [job(22, 6, 4), job(6, 4, 1, 400), job(4, 2, 3, 400)]
+        self.assertEqual(choose(CONFIG, HOST, [job(18)], jobs, 401), [jobs[1]])
+
+    def test_oversized_waiter_cannot_block_an_idle_host_forever(self):
+        self.assertEqual(choose(CONFIG, dict(HOST, free=22), [], [job(24), job(4)], 600), [job(4)])
