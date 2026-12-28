@@ -1406,7 +1406,8 @@ disk path. Include every participating pool in a single profile.
   "reserve": 16,
   "emergency": 3.5,
   "roles": {
-    "general": {"priority": 3, "cpu": 4, "ram": 9, "high": 14, "max": 22},
+    "general": {"priority": 3, "cpu": 4, "ram": 9, "high": 14, "max": 22,
+                "jobRam": {"metadata": 2}},
     "deploy": {"priority": 1, "cpu": 4, "ram": 6, "high": 10, "max": 18,
                "labels": ["release-linux", "docker"], "dockerGiB": 12}
   },
@@ -1448,7 +1449,12 @@ development reserve and emergency margin. The coordinator charges each job
 the larger of its reservation and observed resident use, and checks remaining
 growth against MemAvailable. This accounts for unrelated processes and
 reclaimable cache. It checks disk, CPU idle time, swap writes and memory and I/O
-pressure. The CPU admission budget is 24 logical CPUs with a burst to 28.
+pressure. A role can use `jobRam` to lower its reservation for specific
+`GITHUB_JOB` IDs with measured lower peaks. Each value is an integer from 1
+through the role's `ram`. Unknown jobs retain the full reservation and all jobs
+keep their original memory limits. A job that grows above its reservation is
+charged at its observed usage. The CPU admission budget is 24 logical CPUs
+with a burst to 28 when at least half the CPU is idle and pressure is low.
 Lower priority jobs leave CPU and memory for releases. Priority 0 covers main,
 master, tags and release candidates. Priorities 1 through 4 cover deployment,
 short jobs, normal builds and background work. Optional job ID overrides can

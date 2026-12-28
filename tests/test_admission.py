@@ -21,6 +21,15 @@ class Admission(unittest.TestCase):
         self.assertTrue(choose(CONFIG, host, [job(resident=21)], [job(10)], 1))
         self.assertFalse(choose(CONFIG, host, [job(resident=32)], [job(10)], 1))
 
+    def test_small_job_can_share_a_heavy_slot_but_actual_growth_is_charged(self):
+        normal = dict(job(8, 4, 1), jobRam={"metadata": 2}, job="compile")
+        small = dict(normal, job="metadata")
+        active = [job(24), job(12)]
+        self.assertEqual(choose(CONFIG, HOST, active, [normal, small], 1), [small])
+        self.assertEqual(choose(CONFIG, HOST, active + [small], [small], 1), [small])
+        self.assertFalse(choose(CONFIG, HOST, active + [dict(small, resident=5)], [small], 1))
+        self.assertEqual(choose(CONFIG, dict(HOST, free=6), [], [small, small], 1), [small])
+
     def test_deploy_gets_headroom_and_bypasses_soft_pressure(self):
         release = job(6, 4, 1)
         for field in ("swapOut", "ioPSI"):
@@ -31,7 +40,8 @@ class Admission(unittest.TestCase):
 
     def test_cpu_bursts_only_on_idle_host(self):
         active = [job(6, 8), job(6, 8), job(6, 6)]
-        self.assertTrue(choose(CONFIG, HOST, active, [job(4, 4)], 1))
+        self.assertTrue(choose(CONFIG, dict(HOST, idle=52), active, [job(4, 4)], 1))
+        self.assertFalse(choose(CONFIG, dict(HOST, idle=52, memoryPSI=2), active, [job(4, 4)], 90))
         self.assertFalse(choose(CONFIG, dict(HOST, idle=30), active, [job(4, 4)], 1))
 
     def test_old_batch_waiter_yields_to_new_deployment(self):

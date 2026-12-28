@@ -50,6 +50,11 @@ def main():
                 not 1 <= spec["ram"] <= spec["high"] <= spec["max"] or
                 spec["ram"] + (6 if spec["priority"] >= 2 else 0) > config["budget"]):
             raise ValueError("Invalid or unschedulable role")
+        overrides = spec.get("jobRam", {})
+        if not isinstance(overrides, dict) or any(
+                not name or len(name) > 80 or type(ram) != int or not 1 <= ram <= spec["ram"]
+                for name, ram in overrides.items()):
+            raise ValueError("Invalid per-job memory reservation")
     config["slots"] = {}
     config["priorities"] = profile.get("priorities", {})
     if any(type(v) != int or not 0 <= v <= 4 for v in config["priorities"].values()):
@@ -83,7 +88,7 @@ def main():
             if (folder / "job-hooks").is_symlink():
                 raise ValueError("Redirected hook folder")
             hooks[unit] = folder / "job-hooks"
-            config["slots"][unit] = dict(role=role, work=str(folder / "_work"),
+            config["slots"][unit] = dict(role=role, work=str(folder / "_work"), jobRam=spec.get("jobRam", {}),
                                         **{k: spec[k] for k in ("priority", "ram", "cpu", "high", "max")})
             slots[name] = dict(labels=spec.get("labels", raw["labels"]), cpuPercent=spec["cpu"] * 100,
                                dockerGiB=spec.get("dockerGiB", 20))
