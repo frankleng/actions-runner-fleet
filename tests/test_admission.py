@@ -45,8 +45,28 @@ class Admission(unittest.TestCase):
         self.assertFalse(choose(CONFIG, dict(HOST, idle=30), active, [job(4, 4)], 1))
 
     def test_old_batch_waiter_yields_to_new_deployment(self):
-        jobs = [job(22, 6, 4), job(6, 4, 1, 400), job(4, 2, 3, 400)]
+        jobs = [job(22, 6, 4), job(6, 4, 1, 400), job(12, 2, 3, 400)]
         self.assertEqual(choose(CONFIG, HOST, [job(18)], jobs, 401), [jobs[1]])
+
+    def test_waiting_build_allows_deploys_that_fit_after_current_jobs_finish(self):
+        build = job(24, 8, 0)
+        deploy = job(6, 4, 1, 390)
+        batch = job(9, 4, 3, 400)
+        active = [job(12, resident=8), job(9, 4, resident=8)]
+        host = dict(HOST, free=31)
+        self.assertEqual(choose(CONFIG, host, active, [build, deploy, deploy, batch], 401), [deploy, deploy])
+        # Across polls, backfilled jobs must still count against the reserved capacity.
+        later = dict(deploy, grantedAt=401, resident=5)
+        self.assertFalse(choose(CONFIG, HOST, [active[0], later, later], [build, batch], 402))
+        self.assertEqual(choose(CONFIG, HOST, [later, later], [build, batch], 403), [build])
+
+    def test_backfill_keeps_cpu_and_available_memory_for_the_waiter(self):
+        build = job(24, 8, 0)
+        small = job(5, 4, 1, 390)
+        active = [job(20, 6, resident=18)]
+        self.assertFalse(choose(CONFIG, dict(HOST, free=13), active, [build, small], 401))
+        recent = [dict(job(3, 8), grantedAt=350), dict(job(3, 6), grantedAt=360)]
+        self.assertFalse(choose(CONFIG, dict(HOST, idle=30), active + recent, [build, small], 401))
 
     def test_oversized_waiter_cannot_block_an_idle_host_forever(self):
         self.assertEqual(choose(CONFIG, dict(HOST, free=22), [], [job(24), job(4)], 600), [job(4)])

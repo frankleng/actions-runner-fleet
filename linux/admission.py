@@ -79,6 +79,7 @@ def choose(config, host, active, waiting, now):
     if host["disk"] < 10 or host["memoryPSI"] >= 5:
         return []
     grants = []
+    protected = None
 
     def order(j):
         # Age background work up to P2. Never jump the deployment queue.
@@ -94,10 +95,22 @@ def choose(config, host, active, waiting, now):
         if (cpu + j["cpu"] > (28 if idle else 24) - (0 if urgent else 2) or
                 ram + needed + reserve > config["budget"] or
                 host["free"] - growth - needed < config["emergency"] + reserve):
-            # Let small jobs through, but drain for an aged large job.
-            if now - j["at"] > 300 and active:
-                break
+            # Protect the oldest blocked job in priority order. Work that
+            # started before its grace period expired can drain. New work
+            # must fit alongside it once that original cohort finishes.
+            if age > 300 and active and protected is None:
+                draining = [a for a in active if a.get("grantedAt", 0) < j["at"] + 300]
+                protected = (
+                    sum(a["cpu"] for a in draining) - j["cpu"] - (0 if urgent else 2),
+                    sum(max(reservation(a), a["resident"]) for a in draining) - needed - reserve,
+                )
             continue
+        if protected is not None:
+            cpu_credit, ram_credit = protected
+            if (cpu + j["cpu"] > (28 if idle else 24) + cpu_credit or
+                    ram + needed > config["budget"] + ram_credit or
+                    host["free"] - growth - needed + ram_credit < config["emergency"]):
+                continue
         grants.append(j)
         ram += needed
         growth += needed
@@ -201,6 +214,9 @@ def monitor(config):
             if data and not grant.exists():
                 waiting.append(job)
                 continue
+            if data:
+                # Old boolean grants predate the backfill policy.
+                job["grantedAt"] = json.loads(grant.read_text())
             # Workers that predate installation are charged but never interrupted.
             try:
                 metrics = usage(UNITS / unit)
@@ -231,7 +247,7 @@ def monitor(config):
                 path.unlink(missing_ok=True)
         for job in choose(config, host, active, waiting, now):
             ensure_limits(job["unit"], job)
-            write(STATE / (job["key"] + ".grant"), True)
+            write(STATE / (job["key"] + ".grant"), now)
             print(json.dumps(dict(granted=job["job"], run=job["run"], role=job["role"], ram=reservation(job),
                                   wait=round(now - job["at"], 1), **host)), flush=True)
         if now - last_report >= 30:

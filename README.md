@@ -1464,7 +1464,9 @@ Lower priority jobs leave CPU and memory for releases. Priority 0 covers main,
 master, tags and release candidates. Priorities 1 through 4 cover deployment,
 short jobs, normal builds and background work. Optional job ID overrides can
 raise priority. The service never interrupts running jobs to grant a request.
-Waiting in the job-start hook counts against the workflow timeout.
+Once a job has waited five minutes, smaller jobs can still start if they
+fit now and leave enough CPU and memory for that job after earlier work
+finishes. Waiting in the job-start hook counts against the workflow timeout.
 
 The service enforces CPU weights and soft and hard memory limits per unit.
 The controller enforces CPU quotas and watches Docker job containers with a
