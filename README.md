@@ -1407,7 +1407,7 @@ disk path. Include every participating pool in a single profile.
   "emergency": 3.5,
   "roles": {
     "general": {"priority": 3, "cpu": 4, "ram": 9, "high": 14, "max": 22,
-                "jobRam": {"metadata": 2}},
+                "jobRam": {"metadata": 2}, "jobCpu": {"metadata": 1}},
     "deploy": {"priority": 1, "cpu": 4, "ram": 6, "high": 10, "max": 18,
                "labels": ["release-linux", "docker"], "dockerGiB": 12}
   },
@@ -1460,7 +1460,10 @@ through the role's `ram`. Unknown jobs retain the full reservation and all jobs
 keep their original memory limits. A job that grows above its reservation is
 charged at its observed usage. The CPU admission budget is 24 logical CPUs
 with a burst to 28 when at least half the CPU is idle and pressure is low.
-Lower priority jobs leave CPU and memory for releases. Priority 0 covers main,
+For jobs with low measured CPU use, `jobCpu` can reserve between 1 and the
+role's `cpu` logical CPUs. This changes admission accounting only. The slot
+retains its CPU quota. Lower priority jobs leave four logical CPUs and 8 GiB
+for releases. Priority 0 covers main,
 master, tags and release candidates. Priorities 1 through 4 cover deployment,
 short jobs, normal builds and background work. Optional job ID overrides can
 raise priority. The service never interrupts running jobs to grant a request.

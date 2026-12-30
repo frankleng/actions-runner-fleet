@@ -30,6 +30,17 @@ class Admission(unittest.TestCase):
         self.assertFalse(choose(CONFIG, HOST, active + [dict(small, resident=5)], [small], 1))
         self.assertEqual(choose(CONFIG, dict(HOST, free=6), [], [small, small], 1), [small])
 
+    def test_busy_host_keeps_space_for_sync_and_planning(self):
+        host = dict(HOST, idle=25)
+        batch = job(6, 4)
+        active = [job(16, 8), job(12, 8), batch]
+        self.assertFalse(choose(CONFIG, host, active, [batch], 1))
+        sync = dict(job(6, 4, 1), job="sync", jobCpu={"sync": 3})
+        plan = dict(job(2, 2, 1), job="plan", jobCpu={"plan": 1})
+        self.assertEqual(choose(CONFIG, host, active, [sync, plan], 1), [sync, plan])
+        self.assertEqual(choose(CONFIG, host, active + [sync], [plan, plan], 2), [plan])
+        self.assertFalse(choose(CONFIG, host, active, [dict(sync, ram=9)], 2))
+
     def test_deploy_gets_headroom_and_bypasses_soft_pressure(self):
         release = job(6, 4, 1)
         for field in ("swapOut", "ioPSI"):
@@ -39,7 +50,7 @@ class Admission(unittest.TestCase):
         self.assertFalse(choose(CONFIG, dict(HOST, memoryPSI=8), [], [release], 1))
 
     def test_cpu_bursts_only_on_idle_host(self):
-        active = [job(6, 8), job(6, 8), job(6, 6)]
+        active = [job(6, 8), job(6, 8), job(6, 4)]
         self.assertTrue(choose(CONFIG, dict(HOST, idle=52), active, [job(4, 4)], 1))
         self.assertFalse(choose(CONFIG, dict(HOST, idle=52, memoryPSI=2), active, [job(4, 4)], 90))
         self.assertFalse(choose(CONFIG, dict(HOST, idle=30), active, [job(4, 4)], 1))

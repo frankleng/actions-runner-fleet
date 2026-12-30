@@ -68,12 +68,16 @@ def reservation(job):
     return job.get("jobRam", {}).get(job.get("job"), job["ram"])
 
 
+def cpu_reservation(job):
+    return job.get("jobCpu", {}).get(job.get("job"), job["cpu"])
+
+
 def choose(config, host, active, waiting, now):
     # Charge the larger of the reservation and observed non-reclaimable use.
     # MemAvailable already subtracts resident pages, reserve only future growth.
     ram = sum(max(reservation(j), j["resident"]) for j in active)
     growth = sum(max(0, reservation(j) - j["resident"]) for j in active)
-    cpu = sum(j["cpu"] for j in active)
+    cpu = sum(cpu_reservation(j) for j in active)
     pressure = host["memoryPSI"] >= 1 or host["swapOut"] >= 1024 or host["ioPSI"] >= 10
     idle = host["idle"] >= 50 and not pressure and host["free"] > config["reserve"]
     if host["disk"] < 10 or host["memoryPSI"] >= 5:
@@ -87,12 +91,15 @@ def choose(config, host, active, waiting, now):
 
     for j in sorted(waiting, key=order):
         needed = reservation(j)
+        cores = cpu_reservation(j)
         urgent = j["priority"] < 2
         age = now - j["at"]
         if not urgent and ((pressure and age < 60) or (host["idle"] < 8 and age < 15)):
             continue
-        reserve = 0 if urgent else (4 if idle else 6)
-        if (cpu + j["cpu"] > (28 if idle else 24) - (0 if urgent else 2) or
+        # Keep one four-core verification slot available as batch work fills
+        # the host. Aged jobs can still backfill while the active cohort drains.
+        reserve = 0 if urgent else 8
+        if (cpu + cores > (28 if idle else 24) - (0 if urgent else 4) or
                 ram + needed + reserve > config["budget"] or
                 host["free"] - growth - needed < config["emergency"] + reserve):
             # Protect the oldest blocked job in priority order. Work that
@@ -101,20 +108,20 @@ def choose(config, host, active, waiting, now):
             if age > 300 and active and protected is None:
                 draining = [a for a in active if a.get("grantedAt", 0) < j["at"] + 300]
                 protected = (
-                    sum(a["cpu"] for a in draining) - j["cpu"] - (0 if urgent else 2),
+                    sum(cpu_reservation(a) for a in draining) - cores - (0 if urgent else 4),
                     sum(max(reservation(a), a["resident"]) for a in draining) - needed - reserve,
                 )
             continue
         if protected is not None:
             cpu_credit, ram_credit = protected
-            if (cpu + j["cpu"] > (28 if idle else 24) + cpu_credit or
+            if (cpu + cores > (28 if idle else 24) + cpu_credit or
                     ram + needed > config["budget"] + ram_credit or
                     host["free"] - growth - needed + ram_credit < config["emergency"]):
                 continue
         grants.append(j)
         ram += needed
         growth += needed
-        cpu += j["cpu"]
+        cpu += cores
     return grants
 
 
@@ -248,7 +255,7 @@ def monitor(config):
         for job in choose(config, host, active, waiting, now):
             ensure_limits(job["unit"], job)
             write(STATE / (job["key"] + ".grant"), now)
-            print(json.dumps(dict(granted=job["job"], run=job["run"], role=job["role"], ram=reservation(job),
+            print(json.dumps(dict(granted=job["job"], run=job["run"], role=job["role"], ram=reservation(job), cpu=cpu_reservation(job),
                                   wait=round(now - job["at"], 1), **host)), flush=True)
         if now - last_report >= 30:
             print(json.dumps(dict(active=len(active), waiting=len(waiting), **host)), flush=True)
