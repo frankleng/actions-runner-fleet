@@ -189,6 +189,11 @@ default_runner_dir() {
 require_overlay() {
   local overlay_file
 
+  if [ "${RUNNER_SERVICE_MANAGER}" = "systemd-user" ] && [ ! -f "${OVERLAY_DIR}/save-cpu-quota.mjs" ]; then
+    echo "managed runner overlay file is missing: ${OVERLAY_DIR}/save-cpu-quota.mjs" >&2
+    exit 1
+  fi
+
   for overlay_file in \
     "${OVERLAY_DIR}/env.sh" \
     "${OVERLAY_DIR}/runsvc.sh" \
@@ -264,6 +269,7 @@ copy_overlay() {
   printf '%s\n' "${ROOT_DIR}" > "${runner_dir}/.kit-root"
   install_kit_file "${OVERLAY_DIR}/env.sh" "${runner_dir}/env.sh"
   if [ "${RUNNER_SERVICE_MANAGER}" = "systemd-user" ]; then
+    install_kit_file "${OVERLAY_DIR}/save-cpu-quota.mjs" "${runner_dir}/.kit-save-cpu-quota.mjs"
     install_kit_file "${OVERLAY_DIR}/svc-systemd-user.sh" "${runner_dir}/svc.sh"
   else
     install_kit_file "${OVERLAY_DIR}/svc.sh" "${runner_dir}/svc.sh"
@@ -636,7 +642,7 @@ set_runner_cpu_limit() {
   local name="$1"
   local cpu_quota_percent="$2"
   local runner_dir
-  local quota_path
+  local quota_path node_bin
   local available_cpu_count
   local max_cpu_quota_percent
 
@@ -664,8 +670,14 @@ set_runner_cpu_limit() {
     return 0
   fi
 
-  printf '%s\n' "${cpu_quota_percent}" > "${quota_path}.tmp"
-  mv "${quota_path}.tmp" "${quota_path}"
+  if [ "${RUNNER_SERVICE_MANAGER}" = "systemd-user" ]; then
+    node_bin="${ROOT_DIR}/host-tools/node24/bin/node"
+    [ -x "${node_bin}" ] || node_bin=node
+    "${RUNNERCTL_NODE_BIN:-${node_bin}}" "${OVERLAY_DIR}/save-cpu-quota.mjs" "${runner_dir}" "${cpu_quota_percent}"
+  else
+    printf '%s\n' "${cpu_quota_percent}" > "${quota_path}.tmp"
+    mv "${quota_path}.tmp" "${quota_path}"
+  fi
   echo "CPU limit for ${name}: ${cpu_quota_percent}% (applies when the managed service is installed)"
 }
 

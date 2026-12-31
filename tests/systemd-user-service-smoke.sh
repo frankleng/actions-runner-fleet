@@ -22,6 +22,7 @@ printf '4.69.0\n'
 EOF
 chmod u+x "${temp_dir}/host-tools/pnpm-tools/bin/wrangler"
 cp "${ROOT_DIR}/overlay/svc-systemd-user.sh" "${runner_dir}/svc.sh"
+cp "${ROOT_DIR}/overlay/save-cpu-quota.mjs" "${runner_dir}/.kit-save-cpu-quota.mjs"
 cp "${ROOT_DIR}/overlay/env.sh" "${runner_dir}/env.sh"
 cp "${ROOT_DIR}/overlay/runsvc.sh" "${runner_dir}/bin/runsvc.sh"
 cp "${ROOT_DIR}/overlay/bin/actions.runner.service.template" "${runner_dir}/bin/actions.runner.service.template"
@@ -99,12 +100,31 @@ grep -Fq "CPUQuota=175%" "${unit_path}"
 grep -Fxq "175" "${runner_dir}/.cpu-quota"
 grep -Fq -- "--user set-property --runtime actions.runner.example-org.ubuntu-runner-1.service CPUQuota=175%" "${systemctl_log}"
 
+# Drift still needs a live update even if the saved quota is already correct.
+ln "${runner_dir}/.cpu-quota" "${temp_dir}/previous-quota"
+: > "${systemctl_log}"
+RUNNER_NPROC_BIN="${nproc_stub}" RUNNER_SYSTEMCTL_BIN="${systemctl_stub}" RUNNER_SYSTEMD_USER_DIR="${unit_dir}" RUNNER_TEST_SYSTEMCTL_LOG="${systemctl_log}" "${runner_dir}/svc.sh" set-cpu-limit 175 --defer-reload
+[ "${runner_dir}/.cpu-quota" -ef "${temp_dir}/previous-quota" ]
+grep -Fq -- "--user set-property --runtime actions.runner.example-org.ubuntu-runner-1.service CPUQuota=175%" "${systemctl_log}"
+if grep -Fq -- "--user daemon-reload" "${systemctl_log}"; then
+  echo "expected a deferred reload" >&2
+  exit 1
+fi
+
 printf 'ubuntu-runner-1\t%s\n' "${runner_dir}" > "${registry_path}"
 if RUNNER_SERVICE_MANAGER_OVERRIDE=systemd-user RUNNER_REGISTRY_PATH="${registry_path}" RUNNER_NPROC_BIN="${nproc_stub}" RUNNER_SYSTEMCTL_BIN="${systemctl_stub}" RUNNER_SYSTEMD_USER_DIR="${unit_dir}" RUNNER_TEST_SYSTEMCTL_LOG="${systemctl_log}" "${ROOT_DIR}/manage-runners.sh" set-cpu-limit ubuntu-runner-1 601 >"${temp_dir}/manage-quota.out" 2>"${temp_dir}/manage-quota.err"; then
   echo "expected manage-runners.sh to reject a CPU quota above the available capacity" >&2
   exit 1
 fi
 grep -Fq "between 1% and 600% (6 logical CPUs available)" "${temp_dir}/manage-quota.err"
+
+# The pre-install CLI path must also ignore a leftover shared temporary name.
+mkdir "${temp_dir}/uninstalled"
+printf 'uninstalled\t%s\n' "${temp_dir}/uninstalled" >> "${registry_path}"
+ln -s "${temp_dir}/previous-quota" "${temp_dir}/uninstalled/.cpu-quota.tmp"
+RUNNER_SERVICE_MANAGER_OVERRIDE=systemd-user RUNNER_REGISTRY_PATH="${registry_path}" RUNNER_NPROC_BIN="${nproc_stub}" "${ROOT_DIR}/manage-runners.sh" set-cpu-limit uninstalled 150
+grep -Fxq '175' "${temp_dir}/previous-quota"
+grep -Fxq '150' "${temp_dir}/uninstalled/.cpu-quota"
 
 # Downsizing the host must not make a saved, formerly valid quota hide service status.
 printf '999999\n' > "${runner_dir}/.cpu-quota"
@@ -148,3 +168,13 @@ RUNNER_HOST_TOOLS_DIR="${temp_dir}/host-tools" RUNNER_PNPM_STORE_DIR="${temp_dir
 RUNNER_LOGINCTL_BIN="${loginctl_stub}" RUNNER_TEST_LOGINCTL_LOG="${loginctl_log}" \
 RUNNER_NPROC_BIN="${nproc_stub}" RUNNER_SYSTEMCTL_BIN="${systemctl_stub}" RUNNER_SYSTEMD_USER_DIR="${unit_dir}" RUNNER_TEST_SYSTEMCTL_LOG="${systemctl_log}" "${runner_dir}/svc.sh" install >/dev/null
 cmp -s "${ROOT_DIR}/overlay/runsvc.sh" "${runner_dir}/runsvc.sh"
+
+# Installation must not guess a replacement for an empty saved quota.
+: > "${runner_dir}/.cpu-quota"
+if RUNNER_HOST_TOOLS_DIR="${temp_dir}/host-tools" RUNNER_PNPM_STORE_DIR="${temp_dir}/pnpm-store" \
+  RUNNER_LOGINCTL_BIN="${loginctl_stub}" RUNNER_TEST_LOGINCTL_LOG="${loginctl_log}" \
+  RUNNER_NPROC_BIN="${nproc_stub}" RUNNER_SYSTEMCTL_BIN="${systemctl_stub}" RUNNER_SYSTEMD_USER_DIR="${unit_dir}" RUNNER_TEST_SYSTEMCTL_LOG="${systemctl_log}" "${runner_dir}/svc.sh" install >/dev/null 2>&1; then
+  echo "expected an empty saved quota to block installation" >&2
+  exit 1
+fi
+[ -f "${runner_dir}/.cpu-quota" ] && [ ! -s "${runner_dir}/.cpu-quota" ]
