@@ -85,9 +85,18 @@ def choose(config, host, active, waiting, now):
     grants = []
     protected = None
 
-    def order(j):
+    def order(j, when=now):
         # Age background work up to P2. Never jump the deployment queue.
-        return min(j["priority"], max(2, j["priority"] - int((now - j["at"]) / 300))), j["at"]
+        return min(j["priority"], max(2, j["priority"] - int((when - j["at"]) / 300))), j["at"]
+
+    def drains_before(active_job, waiter):
+        start = active_job.get("grantedAt", 0)
+        if start < waiter["at"] + 300:
+            return True
+        # An older build can start late. Count it as earlier work only
+        # if it was ahead in the queue when granted, not a backfill.
+        return (active_job["at"] < waiter["at"] and
+                order(active_job, start) < order(waiter, start))
 
     for j in sorted(waiting, key=order):
         needed = reservation(j)
@@ -102,11 +111,10 @@ def choose(config, host, active, waiting, now):
         if (cpu + cores > (28 if idle else 24) - (0 if urgent else 4) or
                 ram + needed + reserve > config["budget"] or
                 host["free"] - growth - needed < config["emergency"] + reserve):
-            # Protect the oldest blocked job in priority order. Work that
-            # started before its grace period expired can drain. New work
-            # must fit alongside it once that original cohort finishes.
+            # New work must leave room for the oldest blocked job in
+            # priority order once earlier work finishes.
             if age > 300 and active and protected is None:
-                draining = [a for a in active if a.get("grantedAt", 0) < j["at"] + 300]
+                draining = [a for a in active if drains_before(a, j)]
                 protected = (
                     sum(cpu_reservation(a) for a in draining) - cores - (0 if urgent else 4),
                     sum(max(reservation(a), a["resident"]) for a in draining) - needed - reserve,

@@ -71,6 +71,29 @@ class Admission(unittest.TestCase):
         self.assertFalse(choose(CONFIG, HOST, [active[0], later, later], [build, batch], 402))
         self.assertEqual(choose(CONFIG, HOST, [later, later], [build, batch], 403), [build])
 
+    def test_late_start_of_older_build_does_not_block_safe_backfill(self):
+        config = dict(budget=66, reserve=22, emergency=5)
+        host = dict(HOST, free=47)
+        running = dict(job(22, 3, at=0, resident=7), grantedAt=900)
+        waiting = job(22, 3, at=500)
+        unit = job(9, 4, at=700)
+        # Two builds cannot fit now. A unit fits both now and after the
+        # older build finishes, even though it started after the grace period.
+        self.assertEqual(choose(config, host, [running], [waiting, unit], 1600), [unit])
+        # A later arrival granted at the same time must still count.
+        newer = dict(running, at=600)
+        self.assertFalse(choose(config, host, [newer], [waiting, unit], 1600))
+
+    def test_older_batch_backfill_still_counts_against_release_headroom(self):
+        active = dict(job(20), grantedAt=0)
+        release = job(24, 4, 0, at=500)
+        batch = job(10, 4, 3, at=100)
+        deploy = job(10, 4, 1, at=802)
+        self.assertEqual(choose(CONFIG, HOST, [active], [release, batch], 801), [batch])
+        running = dict(batch, grantedAt=801)
+        self.assertFalse(choose(CONFIG, HOST, [active, running], [release, deploy], 802))
+        self.assertEqual(choose(CONFIG, HOST, [running], [release, deploy], 803), [release])
+
     def test_backfill_keeps_cpu_and_available_memory_for_the_waiter(self):
         build = job(24, 8, 0)
         small = job(5, 4, 1, 390)
