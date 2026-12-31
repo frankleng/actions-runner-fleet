@@ -252,7 +252,8 @@ def monitor(config):
         for path in STATE.iterdir():
             if path.suffix in (".grant", ".request") and path.stem not in seen and time.time() - path.stat().st_mtime > 30:
                 path.unlink(missing_ok=True)
-        for job in choose(config, host, active, waiting, now):
+        grants = choose(config, host, active, waiting, now)
+        for job in grants:
             ensure_limits(job["unit"], job)
             write(STATE / (job["key"] + ".grant"), now)
             print(json.dumps(dict(granted=job["job"], run=job["run"], role=job["role"], ram=reservation(job), cpu=cpu_reservation(job),
@@ -260,7 +261,11 @@ def monitor(config):
         if now - last_report >= 30:
             print(json.dumps(dict(active=len(active), waiting=len(waiting), **host)), flush=True)
             last_report = now
-        (STATE / "heartbeat").touch()
+        # GitHub marks a listener busy even while the started hook sleeps.
+        # Share only the local work paths still waiting after this tick.
+        write(STATE / "heartbeat", dict(at=time.time(), waiting=[
+            j["work"] for j in waiting if j not in grants
+        ]))
         time.sleep(1)
 
 

@@ -410,6 +410,16 @@ export function linuxCpuUsage(c, state, cpus, now = performance.now(), read = ()
   return current.usage;
 }
 
+// The coordinator publishes one atomic heartbeat per second for all pools.
+// Never discount workers when a heartbeat is absent, stale or malformed.
+export function admissionWaiting(text, now) {
+  const { at, waiting } = JSON.parse(text);
+  if (Number.isFinite(at) && at * 1000 <= now && now - at * 1000 < 5000 &&
+      Array.isArray(waiting) && waiting.every(path => typeof path === 'string')) {
+    return new Set(waiting);
+  }
+}
+
 export function hostSample(c, state = {}) {
   const cpus = os.availableParallelism();
   // Windows reports available physical memory directly and has no load average.
@@ -427,6 +437,12 @@ export function hostSample(c, state = {}) {
   if (!Number.isFinite(freeMemoryPercent)) freeMemoryPercent = 0;
   const host = { cpus, load: os.loadavg()[0] / cpus, freeMemoryPercent };
   if (process.platform === 'linux' && c) host.cpuUsage = linuxCpuUsage(c, state, cpus);
+  if (process.platform === 'linux' && c?.warmSlots) {
+    try {
+      const text = readFileSync(`/run/user/${process.getuid()}/runnerctl/heartbeat`, 'utf8');
+      host.admissionWaiting = admissionWaiting(text, Date.now());
+    } catch { /* Older or standalone pools count every busy worker. */ }
+  }
   return host;
 }
 
@@ -455,9 +471,18 @@ export function cpuPolicy(c, count, host, state) {
 // recent and never above the slots active now; otherwise every active slot
 // shares the budget, so finished or newly busy runners are never mis-sized for
 // long.
-export function localSharing(c, state, active, now) {
+export function localSharing(c, state, active, now, local, waiting) {
   const recent = Number.isFinite(state.sharingAt) && now - state.sharingAt <= 3 * c.intervalSeconds * 1000;
-  return Math.max(1, recent ? Math.min(state.sharing, active) : active);
+  if (!recent) return Math.max(1, active);
+  let sharing = state.sharing;
+  if (c.warmSlots && waiting?.size) {
+    for (const [name, assignment] of state.assignments) {
+      const slot = local.get(name);
+      if (slot?.active && !slot.unavailable && slot.id === assignment.id &&
+          waiting.has(slot.directory + '/_work')) sharing--;
+    }
+  }
+  return Math.max(1, Math.min(sharing, active));
 }
 
 // Reuse the last assignment in the local-only part of a poll. A new
@@ -543,7 +568,8 @@ export function plan(c, { runners, queued, queuedAt = [], priorityQueued = new S
     }
   }
   Object.assign(state, { sharing, sharingAt: now, assignments });
-  const { quota } = cpuPolicy(c, sharing, host, state);
+  const working = c.warmSlots ? localSharing(c, state, active.length, now, local, host.admissionWaiting) : sharing;
+  const { quota } = cpuPolicy(c, working, host, state);
   const quotas = slotQuotas(c, local, host, state, now, quota);
   return { queued, waiting, priorityQueued: priorityQueued.size, quotas, active: active.length, busy, desired, pressure: !!state.pressure, quota,
     start: start.map(r => r.name), spares: eligible.slice(start.length).map(r => r.name), retiring: Math.max(0, active.length - desired) };

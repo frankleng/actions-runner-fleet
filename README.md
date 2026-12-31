@@ -1441,7 +1441,10 @@ Health timers run every five minutes. When no alert destination file exists,
 Fixed warm pools check runner registrations and skip repository queue scans.
 Their queue and production counts are `null` in controller reports. Health
 checks flag a pool with no online listeners even when queue depth is unknown.
-Use the admission journal for local waits. Dynamic pools still scan the queue.
+Use the admission journal for local waits. Linux warm pools exclude jobs parked
+at the admission hook from CPU sharing while the coordinator heartbeat is fresh
+(under five seconds). They still count as busy for scheduling and health. Without
+this heartbeat all busy jobs share CPU. Dynamic pools still scan the queue.
 
 Each slot stays warm. Its `labels` replace the pool labels at the next JIT
 registration. Omit generic labels for dedicated work. Verify the labels online

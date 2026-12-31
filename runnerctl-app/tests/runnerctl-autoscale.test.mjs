@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateConfig, githubClient, snapshot, plan, decodeJit, effectiveQuota, hardwareRunnerBounds, hardwareMinCpuQuota, reservationDecision, RESERVATION_GRACE_MS, nextGithubPollAt, localSharing, slotQuotas, linuxCpuUsage,
+import { admissionWaiting, validateConfig, githubClient, snapshot, plan, decodeJit, effectiveQuota, hardwareRunnerBounds, hardwareMinCpuQuota, reservationDecision, RESERVATION_GRACE_MS, nextGithubPollAt, localSharing, slotQuotas, linuxCpuUsage,
   githubFailure, trackHealth, healthWriteDue, HEALTH_WRITE_INTERVAL_MS } from '../lib/runnerctl-autoscale.mjs';
 import { restrictToOwner } from '../lib/runnerctl-platform.mjs';
 
@@ -986,4 +986,29 @@ test('dedicated warm slots refill without queue scans and retain per-slot labels
   assert.deepEqual(result.start, c.runners);
   assert.equal(result.quotas.forSlot('fast'), 200);
   assert.equal(result.quotas.forSlot('build'), 600);
+});
+
+test('warm workers waiting for admission do not dilute active CPU quotas', () => {
+  const { data, local } = fixture(3, 3, 0);
+  const runners = data.runners.splice(0, 3);
+  const names = runners.map(r => r.name);
+  const warmSlots = Object.fromEntries(names.map(name => [name, { labels: ['web'], cpuPercent: 400, dockerGiB: 10 }]));
+  const c = config({ minRunners: 3, maxRunners: 3, runners: names, warmSlots });
+  for (const name of names) local.get(name).directory = '/pool/' + name;
+  const host = { cpus: 8, load: 0.2, freeMemoryPercent: 60 };
+  const state = {};
+  const heartbeat = JSON.stringify({ at: 1, waiting: ['/pool/runner-2/_work', '/other/runner-3/_work'] });
+  const waiting = admissionWaiting(heartbeat, 1200);
+  assert.equal(admissionWaiting(heartbeat, 6000), undefined);
+  assert.equal(admissionWaiting(heartbeat, 900), undefined);
+  assert.equal(admissionWaiting('{"at":1,"waiting":[null]}', 1200), undefined);
+  const p = plan(c, { runners, queued: null }, local, { ...host, admissionWaiting: waiting }, state, 100);
+  assert.equal(p.busy, 3);
+  assert.equal(p.quotas.forSlot(names[0]), 320);
+  assert.equal(localSharing(c, state, 3, 110, local, waiting), 2);
+  // A grant, missing metrics or a replacement generation restores its share.
+  assert.equal(localSharing(c, state, 3, 115, local), 3);
+  local.get(names[1]).id++;
+  assert.equal(localSharing(c, state, 3, 120, local, waiting), 3);
+  assert.equal(plan(c, { runners, queued: null }, local, host, {}, 125).quota, 213);
 });

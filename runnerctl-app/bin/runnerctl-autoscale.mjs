@@ -560,7 +560,7 @@ try {
         if (unavailable) console.error(`${unavailable} slot(s) unavailable; healthy slots remain managed`);
         const host = hostSample(c, state);
         const active = [...local.values()].filter(r => r.active).length;
-        const policy = cpuPolicy(c, localSharing(c, state, active, Date.now()), host, state);
+        const policy = cpuPolicy(c, localSharing(c, state, active, Date.now(), local, host.admissionWaiting), host, state);
         const quotas = slotQuotas(c, local, host, state, Date.now(), policy.quota);
         if (apply && !quitting) await applyQuotas(local, quotas);
         localReport = { mode: apply ? 'apply' : 'dry-run', queueAvailable: false, active, unavailable,
